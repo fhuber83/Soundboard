@@ -11,6 +11,35 @@ window.addEventListener("error", (e) => log("error", e.message));
 window.addEventListener("unhandledrejection", (e) => log("error", String(e.reason)));
 const video = document.getElementById("v");
 let current = null;
+// The window is created at its windowed size and only then grows to
+// fullscreen; until the viewport has caught up, frames would be drawn into a
+// small rectangle in the top-left corner. Keep the video hidden until then.
+let layoutReady = null;
+
+function viewportIsFullscreen() {
+  return window.innerWidth >= screen.width - 2 && window.innerHeight >= screen.height - 2;
+}
+
+function waitForFullscreenLayout(timeoutMs = 1000) {
+  return new Promise((resolve) => {
+    const done = () => {
+      window.removeEventListener("resize", check);
+      clearTimeout(timer);
+      // Let the compositor paint one frame at the new size first.
+      requestAnimationFrame(() => requestAnimationFrame(resolve));
+    };
+    const check = () => {
+      log("info", `viewport ${innerWidth}x${innerHeight}, screen ${screen.width}x${screen.height}, dpr ${devicePixelRatio}`);
+      if (viewportIsFullscreen()) done();
+    };
+    const timer = setTimeout(() => {
+      log("warn", `viewport ${innerWidth}x${innerHeight} did not reach ${screen.width}x${screen.height}`);
+      done();
+    }, timeoutMs);
+    window.addEventListener("resize", check);
+    check();
+  });
+}
 
 function finish() {
   video.pause();
@@ -32,6 +61,10 @@ async function play(req) {
   video.volume = Math.min(1, Math.max(0, req.volume));
   video.loop = !!req.looped;
   try {
+    if (!layoutReady) layoutReady = req.fullscreen ? waitForFullscreenLayout() : Promise.resolve();
+    await layoutReady;
+    if (current !== req) return; // superseded or stopped while waiting
+    video.classList.remove("hidden");
     await video.play();
   } catch (e) {
     log("error", `play() failed for ${req.path}: ${e.message || e}`);

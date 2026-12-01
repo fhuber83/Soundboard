@@ -105,8 +105,107 @@ code { user-select: text; -webkit-user-select: text; word-break: break-all; }
 }
 .banner code { background: var(--panel-2); padding: 1px 5px; border-radius: 4px; }
 
+/* Split view: library | Stream Deck layout */
+main { flex: 1; display: flex; min-height: 0; }
+.library { flex: 1; min-width: 0; overflow: auto; padding: 16px; position: relative; }
+.library.drop-ok::after {
+  content: "Drop here to clear the key";
+  position: absolute;
+  inset: 8px;
+  display: grid;
+  place-items: center;
+  border: 2px dashed var(--danger);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: var(--text);
+  font-weight: 600;
+  pointer-events: none;
+}
+.splitter { flex: none; width: 6px; cursor: col-resize; background: var(--border); opacity: 0.5; }
+.splitter:hover, .splitter.active { opacity: 1; background: var(--primary); }
+.deck-pane {
+  flex: none;
+  width: var(--deck-pane-w, 480px);
+  min-width: 260px;
+  max-width: 75%;
+  overflow: auto;
+  padding: 16px;
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.pane-head { display: flex; align-items: center; gap: 8px; }
+.pane-head h3 { margin: 0; font-size: 15px; }
+.stop-chip {
+  background: #b91c1c;
+  color: #fff;
+  border-radius: 8px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: grab;
+  touch-action: none;
+}
+.deck-views { display: flex; flex-direction: column; gap: 18px; }
+.deck-title { font-weight: 600; margin-bottom: 6px; }
+.deck-title .muted { font-weight: 400; font-size: 12px; }
+.deck-body {
+  display: grid;
+  grid-template-columns: repeat(var(--cols), minmax(0, 72px));
+  gap: clamp(4px, 1.2vw, 9px);
+  justify-content: center;
+  padding: 14px;
+  background: linear-gradient(#1c1f26, #0b0c10);
+  border-radius: 18px;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.08), 0 4px 14px rgb(0 0 0 / 0.35);
+}
+.deck-key {
+  position: relative;
+  aspect-ratio: 1;
+  border-radius: 10px;
+  background: #000;
+  border: 2px solid #23262e;
+  overflow: hidden;
+  cursor: grab;
+  touch-action: none;
+}
+.deck-key.vacant { cursor: default; }
+.deck-key img { width: 100%; height: 100%; display: block; pointer-events: none; }
+.deck-key .key-num { position: absolute; inset: 0; display: grid; place-items: center; color: #4b5060; font-size: 12px; }
+.deck-key:not(.vacant):hover { border-color: #565c6b; }
+.deck-key.drop-ok { border-color: var(--primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 45%, transparent); }
+.deck-key.linked { border-color: var(--text); }
+.drag-src { opacity: 0.35; }
+.drag-ghost {
+  position: fixed;
+  z-index: 200;
+  width: 64px;
+  height: 64px;
+  border-radius: 10px;
+  pointer-events: none;
+  transform: translate(-50%, -50%) rotate(-4deg);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.5);
+  background-size: cover;
+  background-position: center;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  display: grid;
+  place-items: center;
+  text-align: center;
+  padding: 4px;
+  overflow: hidden;
+  text-shadow: 0 1px 2px rgb(0 0 0 / 0.6);
+}
+body.dragging, body.dragging * { cursor: grabbing !important; }
+@media (max-width: 760px) {
+  main { flex-direction: column; }
+  .splitter { display: none; }
+  .deck-pane { width: auto; max-width: none; max-height: 50%; border-top: 1px solid var(--border); }
+}
+
 /* Grid */
-main { flex: 1; overflow: auto; padding: 16px; position: relative; }
 .grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
@@ -182,8 +281,9 @@ main { flex: 1; overflow: auto; padding: 16px; position: relative; }
 .tile.playing .label::after { content: " ♪"; }
 .tile.flash { animation: flash 300ms ease-out; }
 @keyframes flash { from { filter: brightness(1.7); } to { filter: none; } }
-.tile.drag-over { outline: 2px dashed var(--text); outline-offset: 2px; }
-.tile.dragging { opacity: 0.4; }
+.tile { touch-action: none; }
+.tile.drop-ok { outline: 2px dashed var(--text); outline-offset: 2px; }
+.tile.linked { outline: 2px solid var(--text); outline-offset: 2px; }
 
 .empty { text-align: center; margin-top: 12vh; color: var(--muted); }
 .empty h2 { color: var(--text); }
@@ -233,6 +333,8 @@ dialog footer { display: flex; gap: 8px; padding: 12px 20px 16px; border-top: 1p
 .swatches button.sel { border-color: var(--text); }
 .swatches input[type="color"] { width: 34px; height: 28px; padding: 0; border: none; background: none; cursor: pointer; }
 
+.deck-pickers { display: flex; flex-direction: column; gap: 8px; }
+.deck-name { font-size: 12px; color: var(--muted); margin-top: 4px; }
 .deck-picker { display: grid; gap: 6px; justify-content: start; }
 .deck-picker button {
   width: 46px;

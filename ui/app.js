@@ -13,7 +13,7 @@ const $ = (sel, root = document) => root.querySelector(sel);
 
 const state = {
   config: { buttons: [], settings: {} },
-  deck: null,        // DeckInfo from backend
+  decks: [],        // DeckInfo[] from backend, largest first
   deckError: null,
   hotkeys: { backend: "none", active: false, messages: [] },
   wayland: false,
@@ -30,6 +30,13 @@ const ext = (p) => (p.split(/[\\/]/).pop().split(".").pop() || "").toLowerCase()
 const basename = (p) => p.split(/[\\/]/).pop().replace(/\.[^.]+$/, "");
 const kindFor = (p) => (VIDEO_EXT.includes(ext(p)) ? "video" : "audio");
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2));
+
+// Stream Deck keys are stored per device serial: button.deckKeys = { serial: key }.
+const deckKeyOf = (b, serial) => b.deckKeys?.[serial] ?? null;
+const stopKeyOf = (serial) => state.config.settings.deckStopAllKeys?.[serial] ?? null;
+const DECK_MODELS = { Original: "Original", OriginalV2: "Original", Mini: "Mini", MiniMk2: "Mini", MiniDiscord: "Mini", MiniMk2Module: "Mini Module", Xl: "XL", XlV2: "XL", XlV2Module: "XL Module", Mk2: "MK.2", Mk2Scissor: "MK.2", Mk2Module: "MK.2 Module", Mk2ModuleScissor: "MK.2 Module", Neo: "Neo", Plus: "+", PlusXl: "+ XL" };
+const deckModel = (deck) => DECK_MODELS[deck.model] ?? deck.model;
+const deckName = (deck) => `Stream Deck ${deckModel(deck)}`;
 
 function prettyHotkey(accel) {
   if (!accel) return "";
@@ -95,7 +102,6 @@ function renderGrid() {
     tile.className = "tile";
     tile.dataset.id = b.id;
     tile.tabIndex = 0;
-    tile.draggable = true;
     tile.style.setProperty("--c", b.color || "#3b82f6");
     if (b.icon) {
       tile.classList.add("has-icon");
@@ -115,8 +121,14 @@ function renderGrid() {
     };
     if (b.kind === "video") addBadge("▶ video");
     if (b.hotkey) addBadge(prettyHotkey(b.hotkey), "Hotkey");
-    if (b.deckKey != null) addBadge(`SD ${b.deckKey + 1}`, "Stream Deck key");
+    for (const [serial, key] of Object.entries(b.deckKeys || {})) {
+      const deck = state.decks.find((d) => d.serial === serial);
+      const multi = state.decks.length > 1 || !deck;
+      const name = deck ? deckModel(deck) : "?";
+      addBadge(multi ? `SD ${name} ${key + 1}` : `SD ${key + 1}`, `${deck ? deckName(deck) : "Stream Deck (not connected)"}, serial ${serial}, key ${key + 1}`);
+    }
     if (b.looped) addBadge("⟳", "Loops");
+    if (b.cached && b.kind === "audio") addBadge("⚡", "Kept in memory");
 
     const label = document.createElement("div");
     label.className = "label";
@@ -143,17 +155,21 @@ function renderGrid() {
       e.preventDefault();
       openEditor(b.id);
     });
-    attachReorder(tile);
+    makeDraggable(tile, () => ({ type: "button", id: b.id }));
+    linkHover(tile, () => Object.entries(b.deckKeys || {}).map(([serial, key]) => keyEl(serial, key)));
     grid.append(tile);
   }
 }
 
 function renderStatus() {
   const deckChip = $("#chip-deck");
-  if (state.deck) {
-    deckChip.textContent = `Stream Deck: ${state.deck.model} (${state.deck.keyCount} keys)`;
-    deckChip.className = "chip ok";
-    deckChip.title = `Serial ${state.deck.serial}`;
+  const decks = state.decks;
+  if (decks.length) {
+    deckChip.textContent = decks.length === 1
+      ? `Stream Deck: ${deckModel(decks[0])} (${decks[0].keyCount} keys)`
+      : `Stream Decks: ${decks.map(deckModel).join(", ")}`;
+    deckChip.className = `chip ${state.deckError ? "warn" : "ok"}`;
+    deckChip.title = decks.map((d) => `${deckName(d)}: ${d.keyCount} keys, serial ${d.serial}`).join("\n");
   } else if (state.deckError) {
     deckChip.textContent = "Stream Deck: error";
     deckChip.className = "chip warn";
@@ -283,20 +299,39 @@ async function renderKey(w, h, { color, label, icon, playing, stop }) {
   return c.toDataURL("image/png");
 }
 
+// Last image sent per deck serial and key, so only changed keys go over USB.
+// Cleared whenever the set of connected decks changes (a replugged deck is blank).
+const deckSent = new Map();
 let deckRenderSeq = 0;
 async function renderDeck() {
-  const deck = state.deck;
-  if (!deck) return;
+  renderDeckView();
   const seq = ++deckRenderSeq;
+  for (const deck of state.decks) {
+    const images = await renderDeckImages(deck, seq);
+    if (!images) return; // a newer render started
+    if (!images.length) continue;
+    const sent = deckSent.get(deck.serial) ?? new Map();
+    deckSent.set(deck.serial, sent);
+    for (const { key, png } of images) sent.set(key, png);
+    invoke("deck_set_images", { serial: deck.serial, images }).catch((e) => {
+      deckSent.delete(deck.serial);
+      toast(`Stream Deck: ${e}`);
+    });
+  }
+}
+
+/** Renders the keys of one deck that changed since the last send, or null if superseded. */
+async function renderDeckImages(deck, seq) {
   const [w, h] = deck.imageSize;
-  const stopKey = state.config.settings.deckStopAllKey;
+  const stopKey = stopKeyOf(deck.serial);
+  const sent = deckSent.get(deck.serial);
   const images = [];
   for (let key = 0; key < deck.keyCount; key++) {
     let png = null;
     if (stopKey === key) {
       png = await renderKey(w, h, { color: "#b91c1c", label: "Stop all", stop: true });
     } else {
-      const b = state.config.buttons.find((x) => x.deckKey === key);
+      const b = state.config.buttons.find((x) => deckKeyOf(x, deck.serial) === key);
       if (b) {
         try {
           png = await renderKey(w, h, {
@@ -311,61 +346,368 @@ async function renderDeck() {
         }
       }
     }
-    if (seq !== deckRenderSeq) return; // a newer render started
+    if (seq !== deckRenderSeq) return null;
+    setKeyImage(deck.serial, key, png);
+    if (sent?.has(key) && sent.get(key) === png) continue;
     images.push({ key, png });
   }
-  invoke("deck_set_images", { images }).catch((e) => toast(`Stream Deck: ${e}`));
+  return images;
 }
 
 // ---------------------------------------------------------------------------
-// Reordering tiles by drag & drop
+// Stream Deck layout (right side of the split view)
 // ---------------------------------------------------------------------------
 
-let dragId = null;
-function attachReorder(tile) {
-  tile.addEventListener("dragstart", (e) => {
-    dragId = tile.dataset.id;
-    tile.classList.add("dragging");
-    e.dataTransfer.effectAllowed = "move";
-    e.dataTransfer.setData("text/plain", dragId);
+// Latest rendered image per "serial:key" (null = empty key), shared with the
+// on-screen layout so it shows exactly what the device shows.
+const keyImages = new Map();
+const keyEl = (serial, key) => document.querySelector(`.deck-key[data-serial="${CSS.escape(serial)}"][data-key="${key}"]`);
+
+function setKeyImage(serial, key, png) {
+  keyImages.set(`${serial}:${key}`, png);
+  const el = keyEl(serial, key);
+  if (el) fillKey(el, png);
+}
+
+function fillKey(el, png) {
+  el.classList.toggle("vacant", !png);
+  if (png) {
+    let img = el.querySelector("img");
+    if (!img) {
+      img = document.createElement("img");
+      img.alt = "";
+      img.draggable = false;
+      el.replaceChildren(img);
+    }
+    if (img.src !== png) img.src = png;
+  } else {
+    const n = document.createElement("span");
+    n.className = "key-num";
+    n.textContent = Number(el.dataset.key) + 1;
+    el.replaceChildren(n);
+  }
+}
+
+/** What sits on a key: {stop:true}, {id} or null. */
+function occupant(serial, key) {
+  if (stopKeyOf(serial) === key) return { stop: true };
+  const b = state.config.buttons.find((x) => deckKeyOf(x, serial) === key);
+  return b ? { id: b.id } : null;
+}
+
+function clearKey(serial, key) {
+  const stops = state.config.settings.deckStopAllKeys;
+  if (stops?.[serial] === key) delete stops[serial];
+  for (const b of state.config.buttons) if (deckKeyOf(b, serial) === key) delete b.deckKeys[serial];
+}
+
+/** Puts `occ` on a key. A button or the stop key has one key per deck, so this moves it there. */
+function placeOn(serial, key, occ) {
+  clearKey(serial, key);
+  if (occ.stop) {
+    state.config.settings.deckStopAllKeys ??= {};
+    state.config.settings.deckStopAllKeys[serial] = key;
+  } else {
+    const b = state.config.buttons.find((x) => x.id === occ.id);
+    if (!b) return;
+    b.deckKeys ??= {};
+    b.deckKeys[serial] = key;
+  }
+}
+
+const sameOcc = (a, b) => !!a && !!b && (a.stop ? !!b.stop : a.id === b.id);
+
+/**
+ * Moves `occ` to `to`. `from` is where it currently sits ({serial,key}) or null.
+ * Within one deck, whatever was on `to` swaps into `from`; otherwise it's replaced.
+ */
+function assignKey(occ, from, to, { copy = false } = {}) {
+  const displaced = occupant(to.serial, to.key);
+  if (sameOcc(displaced, occ)) return false;
+  if (from && !copy && from.serial !== to.serial) clearKey(from.serial, from.key);
+  placeOn(to.serial, to.key, occ);
+  if (displaced && from && from.serial === to.serial) placeOn(from.serial, from.key, displaced);
+  return true;
+}
+
+function deckChanged() {
+  renderGrid();
+  renderDeck();
+  save();
+}
+
+let deckViewKey = "";
+function renderDeckView() {
+  const pane = $("#deck-pane");
+  const show = state.decks.length > 0;
+  pane.hidden = !show;
+  $("#splitter").hidden = !show;
+  if (!show || drag.active) return; // don't rebuild under a drag in progress
+
+  // Rebuild only when the set of decks changes; key images update in place.
+  const sig = state.decks.map((d) => `${d.serial}/${d.rows}x${d.columns}`).join(",");
+  if (sig === deckViewKey) return;
+  deckViewKey = sig;
+
+  const views = $("#deck-views");
+  views.replaceChildren();
+  for (const deck of state.decks) {
+    const wrap = document.createElement("div");
+    wrap.className = "deck";
+    const title = document.createElement("div");
+    title.className = "deck-title";
+    title.append(deckName(deck) + " ");
+    const serial = document.createElement("span");
+    serial.className = "muted";
+    serial.textContent = `· ${deck.serial}`;
+    title.append(serial);
+    const body = document.createElement("div");
+    body.className = "deck-body";
+    body.style.setProperty("--cols", deck.columns);
+    for (let key = 0; key < deck.keyCount; key++) body.append(makeKeyEl(deck.serial, key));
+    wrap.append(title, body);
+    views.append(wrap);
+  }
+}
+
+function makeKeyEl(serial, key) {
+  const el = document.createElement("div");
+  el.className = "deck-key";
+  el.dataset.serial = serial;
+  el.dataset.key = key;
+  el.dataset.drop = "key";
+  fillKey(el, keyImages.get(`${serial}:${key}`) ?? null);
+  const describe = () => {
+    const o = occupant(serial, key);
+    if (o?.stop) return `Key ${key + 1}: Stop all`;
+    const b = o && state.config.buttons.find((x) => x.id === o.id);
+    return b ? `Key ${key + 1}: ${b.label || basename(b.path)} (click to play, right-click to edit)` : `Key ${key + 1}: empty`;
+  };
+  el.addEventListener("mouseenter", () => (el.title = describe()));
+  el.addEventListener("click", () => {
+    const o = occupant(serial, key);
+    if (o?.stop) invoke("stop_all_cmd");
+    else if (o) invoke("trigger", { id: o.id });
   });
-  tile.addEventListener("dragend", () => {
-    dragId = null;
-    tile.classList.remove("dragging");
-    document.querySelectorAll(".drag-over").forEach((t) => t.classList.remove("drag-over"));
-  });
-  tile.addEventListener("dragover", (e) => {
-    if (!dragId || dragId === tile.dataset.id) return;
+  el.addEventListener("contextmenu", (e) => {
     e.preventDefault();
-    tile.classList.add("drag-over");
+    const o = occupant(serial, key);
+    if (o?.id) openEditor(o.id);
+    else if (o?.stop) openSettings();
   });
-  tile.addEventListener("dragleave", () => tile.classList.remove("drag-over"));
-  tile.addEventListener("drop", (e) => {
-    e.preventDefault();
-    if (!dragId || dragId === tile.dataset.id) return;
+  makeDraggable(el, () => {
+    const o = occupant(serial, key);
+    return o && { type: "key", serial, key, occ: o };
+  });
+  linkHover(el, () => {
+    const o = occupant(serial, key);
+    return o?.id ? [document.querySelector(`.tile[data-id="${CSS.escape(o.id)}"]`)] : [];
+  });
+  return el;
+}
+
+/** Outlines the related elements (a tile's keys, a key's tile) while hovering. */
+function linkHover(el, related) {
+  let on = [];
+  el.addEventListener("mouseenter", () => {
+    if (drag.active) return;
+    on = related().filter(Boolean);
+    on.forEach((x) => x.classList.add("linked"));
+  });
+  el.addEventListener("mouseleave", () => {
+    on.forEach((x) => x.classList.remove("linked"));
+    on = [];
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Drag & drop inside the window. Pointer events rather than HTML5 DnD: with
+// Tauri's OS file drop enabled, WebView2 (Windows) never fires HTML5 drag events.
+// ---------------------------------------------------------------------------
+
+const drag = { pending: null, active: false, payload: null, src: null, ghost: null, target: null, suppressClick: false };
+
+function makeDraggable(el, getPayload) {
+  el.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || e.target.closest("button")) return;
+    drag.pending = { el, getPayload, x: e.clientX, y: e.clientY };
+  });
+}
+
+function startDrag(e) {
+  const { el, getPayload } = drag.pending;
+  const payload = getPayload();
+  drag.pending = null;
+  if (!payload) return;
+  drag.active = true;
+  drag.payload = payload;
+  drag.src = el;
+  el.classList.add("drag-src");
+  document.body.classList.add("dragging");
+  document.querySelectorAll(".linked").forEach((x) => x.classList.remove("linked"));
+
+  const ghost = document.createElement("div");
+  ghost.className = "drag-ghost";
+  const img = el.querySelector("img");
+  if (img) ghost.style.backgroundImage = `url("${img.src}")`;
+  else if (payload.type === "stop") {
+    ghost.style.background = "#b91c1c";
+    ghost.textContent = "■ Stop all";
+  } else {
+    const b = state.config.buttons.find((x) => x.id === payload.id);
+    ghost.style.background = b?.color || "#3b82f6";
+    if (b?.icon) {
+      ghost.style.backgroundImage = `linear-gradient(to top, rgb(0 0 0 / 0.7), transparent 60%), url("${convertFileSrc(b.icon)}")`;
+      ghost.style.backgroundSize = "cover";
+    }
+    ghost.textContent = b ? b.label || basename(b.path) : "";
+  }
+  document.body.append(ghost);
+  drag.ghost = ghost;
+  moveDrag(e);
+}
+
+/** The element under the pointer that accepts the current payload, if any. */
+function dropTargetAt(x, y) {
+  const el = document.elementFromPoint(x, y);
+  if (!el) return null;
+  const p = drag.payload;
+  const key = el.closest(".deck-key");
+  if (key) return key === drag.src ? null : key;
+  if (p.type === "button") {
+    const tile = el.closest(".tile");
+    return tile && tile.dataset.id !== p.id ? tile : null;
+  }
+  if (p.type === "key") return el.closest("#library");
+  return null;
+}
+
+function moveDrag(e) {
+  drag.ghost.style.left = `${e.clientX}px`;
+  drag.ghost.style.top = `${e.clientY}px`;
+  const target = dropTargetAt(e.clientX, e.clientY);
+  if (target !== drag.target) {
+    drag.target?.classList.remove("drop-ok");
+    target?.classList.add("drop-ok");
+    drag.target = target;
+  }
+}
+
+function endDrag(e, cancelled) {
+  const { payload, target } = drag;
+  drag.src?.classList.remove("drag-src");
+  drag.target?.classList.remove("drop-ok");
+  drag.ghost?.remove();
+  document.body.classList.remove("dragging");
+  Object.assign(drag, { active: false, payload: null, src: null, ghost: null, target: null, suppressClick: true });
+  // The click that follows pointerup must not play the sound.
+  setTimeout(() => (drag.suppressClick = false), 0);
+  if (cancelled || !target) {
+    renderDeckView();
+    return;
+  }
+  drop(payload, target, e.ctrlKey);
+}
+
+function drop(p, target, ctrl) {
+  if (target.classList.contains("deck-key")) {
+    const to = { serial: target.dataset.serial, key: Number(target.dataset.key) };
+    let changed;
+    if (p.type === "key") {
+      changed = assignKey(p.occ, { serial: p.serial, key: p.key }, to, { copy: ctrl && p.serial !== to.serial });
+    } else {
+      const occ = p.type === "stop" ? { stop: true } : { id: p.id };
+      const cur = p.type === "stop" ? stopKeyOf(to.serial) : deckKeyOf(state.config.buttons.find((x) => x.id === p.id) || {}, to.serial);
+      changed = assignKey(occ, cur == null ? null : { serial: to.serial, key: cur }, to);
+    }
+    if (changed) deckChanged();
+    else renderDeckView();
+  } else if (target.classList.contains("tile")) {
+    // Reorder the library.
     const list = state.config.buttons;
-    const from = list.findIndex((b) => b.id === dragId);
+    const from = list.findIndex((b) => b.id === p.id);
     const [moved] = list.splice(from, 1);
-    const to = list.findIndex((b) => b.id === tile.dataset.id);
+    const to = list.findIndex((b) => b.id === target.dataset.id);
     list.splice(from <= to ? to + 1 : to, 0, moved);
     renderGrid();
     save();
-  });
+  } else if (target.id === "library") {
+    clearKey(p.serial, p.key);
+    deckChanged();
+  }
 }
+
+window.addEventListener("pointermove", (e) => {
+  if (drag.pending && !drag.active && Math.hypot(e.clientX - drag.pending.x, e.clientY - drag.pending.y) > 6) startDrag(e);
+  else if (drag.active) moveDrag(e);
+});
+window.addEventListener("pointerup", (e) => {
+  drag.pending = null;
+  if (drag.active) endDrag(e, false);
+});
+window.addEventListener("pointercancel", (e) => {
+  drag.pending = null;
+  if (drag.active) endDrag(e, true);
+});
+window.addEventListener("keydown", (e) => {
+  if (drag.active && e.key === "Escape") {
+    e.stopImmediatePropagation();
+    endDrag(e, true);
+  }
+}, true);
+window.addEventListener("click", (e) => {
+  if (drag.suppressClick) {
+    e.stopPropagation();
+    e.preventDefault();
+  }
+}, true);
+makeDraggable($("#stop-chip"), () => ({ type: "stop" }));
+
+// Resizable split.
+(() => {
+  const splitter = $("#splitter");
+  const pane = $("#deck-pane");
+  const apply = (w) => pane.style.setProperty("--deck-pane-w", `${w}px`);
+  try {
+    const w = Number(localStorage.getItem("deckPaneWidth"));
+    if (w) apply(w);
+  } catch {}
+  splitter.addEventListener("pointerdown", (e) => {
+    splitter.setPointerCapture(e.pointerId);
+    splitter.classList.add("active");
+    const startX = e.clientX;
+    const startW = pane.getBoundingClientRect().width;
+    const move = (ev) => apply(Math.max(260, Math.min(window.innerWidth * 0.75, startW - (ev.clientX - startX))));
+    const up = () => {
+      splitter.classList.remove("active");
+      splitter.removeEventListener("pointermove", move);
+      splitter.removeEventListener("pointerup", up);
+      try {
+        localStorage.setItem("deckPaneWidth", Math.round(pane.getBoundingClientRect().width));
+      } catch {}
+    };
+    splitter.addEventListener("pointermove", move);
+    splitter.addEventListener("pointerup", up);
+  });
+})();
 
 // ---------------------------------------------------------------------------
 // Adding files
 // ---------------------------------------------------------------------------
 
-function nextFreeDeckKey() {
-  if (!state.deck) return null;
-  const used = new Set(state.config.buttons.map((b) => b.deckKey).filter((k) => k != null));
-  if (state.config.settings.deckStopAllKey != null) used.add(state.config.settings.deckStopAllKey);
-  for (let k = 0; k < state.deck.keyCount; k++) if (!used.has(k)) return k;
-  return null;
+/** Assignment for a new button: the first free key, trying the largest deck first. */
+function nextFreeDeckKeys() {
+  for (const deck of state.decks) {
+    const used = new Set(state.config.buttons.map((b) => deckKeyOf(b, deck.serial)).filter((k) => k != null));
+    const stop = stopKeyOf(deck.serial);
+    if (stop != null) used.add(stop);
+    for (let k = 0; k < deck.keyCount; k++) if (!used.has(k)) return { [deck.serial]: k };
+  }
+  return {};
 }
 
-function addFiles(paths) {
+/** Adds buttons for files. With `target` ({serial,key}), the first one goes onto that key. */
+function addFiles(paths, target = null) {
   const media = paths.filter((p) => MEDIA_EXT.includes(ext(p)));
   if (media.length < paths.length) toast(`Skipped ${paths.length - media.length} unsupported file(s).`, "info");
   for (const path of media) {
@@ -380,9 +722,14 @@ function addFiles(paths) {
       volume: 1,
       mode: "restart",
       looped: false,
+      cached: false,
       hotkey: null,
-      deckKey: nextFreeDeckKey(),
+      deckKeys: target ? {} : nextFreeDeckKeys(),
     });
+    if (target) {
+      placeOn(target.serial, target.key, { id: state.config.buttons.at(-1).id });
+      target = null;
+    }
   }
   if (media.length) {
     renderGrid();
@@ -432,13 +779,27 @@ function setHotkeyInput(input, accel) {
 // ---------------------------------------------------------------------------
 
 /**
- * Renders a clickable mini Stream Deck. `owner(key)` returns {label,color} of
- * whatever occupies a key (or null). Calls `onPick(keyOrNull)`.
+ * Renders one clickable picker per connected Stream Deck into `container`.
+ * `owner(serial, key)` returns {label,color} of whatever occupies a key (or
+ * null), `selected(serial)` the selected key. Calls `onPick(serial, keyOrNull)`.
  */
-function renderDeckPicker(container, selected, owner, onPick) {
+function renderDeckPickers(container, selected, owner, onPick) {
   container.replaceChildren();
-  const cols = state.deck?.columns ?? 5;
-  const rows = state.deck?.rows ?? 3;
+  for (const deck of state.decks) {
+    const title = document.createElement("div");
+    title.className = "deck-name";
+    title.textContent = state.decks.length > 1 ? `${deckName(deck)} · ${deck.serial}` : "";
+    title.hidden = state.decks.length < 2;
+    const grid = document.createElement("div");
+    grid.className = "deck-picker";
+    renderDeckPicker(grid, deck, selected(deck.serial), (key) => owner(deck.serial, key), (key) => onPick(deck.serial, key));
+    container.append(title, grid);
+  }
+}
+
+function renderDeckPicker(container, deck, selected, owner, onPick) {
+  const cols = deck.columns;
+  const rows = deck.rows;
   container.style.gridTemplateColumns = `repeat(${cols}, auto)`;
   for (let key = 0; key < cols * rows; key++) {
     const btn = document.createElement("button");
@@ -473,25 +834,42 @@ let editing = null; // working copy
 let editingIsNew = false;
 
 function renderEditorDeckPicker() {
-  const sel = editing.deckKey ?? null;
-  const stopKey = state.config.settings.deckStopAllKey;
-  renderDeckPicker(
-    $("#deck-picker"),
-    sel,
-    (key) => {
-      if (key === sel) return { label: formEdit.label.value || "This", color: formEdit.color.value };
-      if (key === stopKey) return { label: "Stop", color: "#b91c1c" };
-      const b = state.config.buttons.find((x) => x.deckKey === key && x.id !== editing.id);
+  editing.deckKeys ??= {};
+  const container = $("#deck-pickers");
+  renderDeckPickers(
+    container,
+    (serial) => deckKeyOf(editing, serial),
+    (serial, key) => {
+      if (key === deckKeyOf(editing, serial)) return { label: formEdit.label.value || "This", color: formEdit.color.value };
+      if (key === stopKeyOf(serial)) return { label: "Stop", color: "#b91c1c" };
+      const b = state.config.buttons.find((x) => deckKeyOf(x, serial) === key && x.id !== editing.id);
       return b ? { label: b.label, color: b.color } : null;
     },
-    (key) => {
-      editing.deckKey = key;
+    (serial, key) => {
+      if (key == null) delete editing.deckKeys[serial];
+      else editing.deckKeys[serial] = key;
       renderEditorDeckPicker();
     },
   );
-  $("#deck-key-hint").textContent = state.deck
-    ? `(${state.deck.model}; picking a used key moves it here)`
-    : "(no device connected — showing a 15-key layout)";
+  // Keys on decks that aren't plugged in are kept, but can be removed here.
+  for (const [serial, key] of Object.entries(editing.deckKeys)) {
+    if (state.decks.some((d) => d.serial === serial)) continue;
+    const row = document.createElement("div");
+    row.className = "row muted";
+    row.append(`Key ${key + 1} on a Stream Deck that isn't connected (serial ${serial}) `);
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.textContent = "Remove";
+    rm.addEventListener("click", () => {
+      delete editing.deckKeys[serial];
+      renderEditorDeckPicker();
+    });
+    row.append(rm);
+    container.append(row);
+  }
+  $("#deck-key-hint").textContent = state.decks.length
+    ? "(picking a used key moves it here)"
+    : "(no device connected)";
 }
 
 function renderSwatches(current) {
@@ -516,7 +894,7 @@ function openEditor(id) {
   editingIsNew = !existing;
   editing = existing
     ? structuredClone(existing)
-    : { id: uid(), label: "", path: "", kind: "audio", color: COLORS[state.config.buttons.length % COLORS.length], icon: null, volume: 1, mode: "restart", looped: false, hotkey: null, deckKey: nextFreeDeckKey() };
+    : { id: uid(), label: "", path: "", kind: "audio", color: COLORS[state.config.buttons.length % COLORS.length], icon: null, volume: 1, mode: "restart", looped: false, cached: false, hotkey: null, deckKeys: nextFreeDeckKeys() };
 
   $("#edit-title").textContent = editingIsNew ? "Add button" : "Edit button";
   $('[data-action="delete"]', formEdit).hidden = editingIsNew;
@@ -527,6 +905,8 @@ function openEditor(id) {
   formEdit.volume.value = Math.round(editing.volume * 100);
   $("#vol-val").textContent = `${formEdit.volume.value}%`;
   formEdit.looped.checked = editing.looped;
+  formEdit.cached.checked = !!editing.cached;
+  updateCachedRow();
   formEdit.color.value = editing.color;
   formEdit.icon.value = editing.icon || "";
   setHotkeyInput(formEdit.hotkey, editing.hotkey);
@@ -546,17 +926,24 @@ function readEditor() {
     mode: formEdit.mode.value,
     volume: Number(formEdit.volume.value) / 100,
     looped: formEdit.looped.checked,
+    cached: formEdit.kind.value === "audio" && formEdit.cached.checked,
     color: formEdit.color.value,
     icon: formEdit.icon.value.trim() || null,
     hotkey: formEdit.hotkey.dataset.accel || null,
   };
 }
 
+// Caching only applies to audio (video plays in the web view).
+function updateCachedRow() {
+  $("#cached-row").hidden = formEdit.kind.value !== "audio";
+}
+formEdit.kind.addEventListener("change", updateCachedRow);
+
 formEdit.volume.addEventListener("input", () => ($("#vol-val").textContent = `${formEdit.volume.value}%`));
 formEdit.color.addEventListener("input", () => renderSwatches(formEdit.color.value));
 formEdit.path.addEventListener("change", () => {
   const p = formEdit.path.value.trim();
-  if (p) formEdit.kind.value = kindFor(p);
+  if (p) { formEdit.kind.value = kindFor(p); updateCachedRow(); }
 });
 setupHotkeyInput(formEdit.hotkey);
 
@@ -568,6 +955,7 @@ formEdit.addEventListener("click", async (e) => {
     if (p) {
       formEdit.path.value = p;
       formEdit.kind.value = kindFor(p);
+      updateCachedRow();
       if (!formEdit.label.value) formEdit.label.value = basename(p);
     }
   } else if (action === "browse-icon") {
@@ -595,15 +983,16 @@ dlgEdit.addEventListener("close", () => {
     toast("No file selected — the button was saved but won't play anything.", "info");
   }
   // A Stream Deck key or hotkey belongs to one button only.
+  const deckKeys = Object.entries(b.deckKeys || {});
   for (const other of state.config.buttons) {
     if (other.id === b.id) continue;
-    if (b.deckKey != null && other.deckKey === b.deckKey) other.deckKey = null;
+    for (const [serial, key] of deckKeys) if (deckKeyOf(other, serial) === key) delete other.deckKeys[serial];
     if (b.hotkey && other.hotkey === b.hotkey) {
       other.hotkey = null;
       toast(`Hotkey moved from "${other.label}".`, "info");
     }
   }
-  if (b.deckKey != null && state.config.settings.deckStopAllKey === b.deckKey) state.config.settings.deckStopAllKey = null;
+  for (const [serial, key] of deckKeys) if (stopKeyOf(serial) === key) delete state.config.settings.deckStopAllKeys[serial];
   const idx = state.config.buttons.findIndex((x) => x.id === b.id);
   if (idx >= 0) state.config.buttons[idx] = b;
   else state.config.buttons.push(b);
@@ -618,7 +1007,7 @@ dlgEdit.addEventListener("close", () => {
 
 const dlgSettings = $("#dlg-settings");
 const formSettings = $("#form-settings");
-let settingsStopKey = null;
+let settingsStopKeys = {};
 
 function fillDeviceSelect(select, devices, value, defaultLabel) {
   select.replaceChildren(new Option(defaultLabel, ""));
@@ -628,16 +1017,17 @@ function fillDeviceSelect(select, devices, value, defaultLabel) {
 }
 
 function renderSettingsDeckPicker() {
-  renderDeckPicker(
-    $("#deck-stop-picker"),
-    settingsStopKey,
-    (key) => {
-      if (key === settingsStopKey) return { label: "Stop", color: "#b91c1c" };
-      const b = state.config.buttons.find((x) => x.deckKey === key);
+  renderDeckPickers(
+    $("#deck-stop-pickers"),
+    (serial) => settingsStopKeys[serial] ?? null,
+    (serial, key) => {
+      if (key === settingsStopKeys[serial]) return { label: "Stop", color: "#b91c1c" };
+      const b = state.config.buttons.find((x) => deckKeyOf(x, serial) === key);
       return b ? { label: b.label, color: b.color } : null;
     },
-    (key) => {
-      settingsStopKey = key;
+    (serial, key) => {
+      if (key == null) delete settingsStopKeys[serial];
+      else settingsStopKeys[serial] = key;
       renderSettingsDeckPicker();
     },
   );
@@ -661,16 +1051,17 @@ async function openSettings() {
   formSettings.videoFullscreen.checked = !!s.videoFullscreen;
   formSettings.videoAlwaysOnTop.checked = !!s.videoAlwaysOnTop;
   formSettings.videoCloseOnEnd.checked = !!s.videoCloseOnEnd;
-  settingsStopKey = s.deckStopAllKey ?? null;
+  settingsStopKeys = { ...(s.deckStopAllKeys || {}) };
   renderSettingsDeckPicker();
 
   $("#hotkey-help").textContent = state.wayland
     ? "Wayland: hotkeys go through your desktop's Global Shortcuts portal. The first time, your desktop asks you to confirm them. You can also change them later in its shortcut settings."
     : "Hotkeys work system-wide, even when another app has focus.";
   $("#portal-row").hidden = !(state.wayland && state.hotkeys.active);
-  $("#deck-help").textContent = state.deck
-    ? `${state.deck.model}, serial ${state.deck.serial}.`
-    : state.deckError || "No Stream Deck connected.";
+  $("#deck-help").textContent = [
+    ...state.decks.map((d) => `${deckName(d)}, serial ${d.serial}.`),
+    ...(state.deckError ? [state.deckError] : []),
+  ].join(" ") || "No Stream Deck connected.";
   dlgSettings.showModal();
 }
 
@@ -693,9 +1084,9 @@ dlgSettings.addEventListener("close", () => {
   s.videoFullscreen = formSettings.videoFullscreen.checked;
   s.videoAlwaysOnTop = formSettings.videoAlwaysOnTop.checked;
   s.videoCloseOnEnd = formSettings.videoCloseOnEnd.checked;
-  s.deckStopAllKey = settingsStopKey;
-  if (settingsStopKey != null) {
-    for (const b of state.config.buttons) if (b.deckKey === settingsStopKey) b.deckKey = null;
+  s.deckStopAllKeys = settingsStopKeys;
+  for (const [serial, key] of Object.entries(settingsStopKeys)) {
+    for (const b of state.config.buttons) if (deckKeyOf(b, serial) === key) delete b.deckKeys[serial];
   }
   renderGrid();
   renderDeck();
@@ -739,12 +1130,28 @@ window.addEventListener("keydown", (e) => {
 });
 
 // File drag & drop from the OS (Tauri delivers real paths).
+// Dropping onto a Stream Deck key puts the (first) new button on that key.
+let fileDropKey = null;
 getCurrentWebview().onDragDropEvent((event) => {
   const overlay = $("#drop-overlay");
-  const { type } = event.payload;
-  if (type === "enter" || type === "over") overlay.hidden = false;
-  else overlay.hidden = true;
-  if (type === "drop") addFiles(event.payload.paths || []);
+  const { type, position } = event.payload;
+  let key = null;
+  if (position) {
+    // Tauri reports physical pixels.
+    const dpr = window.devicePixelRatio || 1;
+    key = document.elementFromPoint(position.x / dpr, position.y / dpr)?.closest(".deck-key") ?? null;
+  }
+  if (key !== fileDropKey) {
+    fileDropKey?.classList.remove("drop-ok");
+    if (type === "enter" || type === "over") key?.classList.add("drop-ok");
+    fileDropKey = key;
+  }
+  overlay.hidden = !(type === "enter" || type === "over") || !!key;
+  if (type === "drop") addFiles(event.payload.paths || [], key && { serial: key.dataset.serial, key: Number(key.dataset.key) });
+  if (type !== "enter" && type !== "over") {
+    fileDropKey?.classList.remove("drop-ok");
+    fileDropKey = null;
+  }
 });
 
 function flash(id) {
@@ -764,14 +1171,21 @@ async function init() {
     state.playing = new Set(e.payload);
     document.querySelectorAll(".tile").forEach((t) => t.classList.toggle("playing", state.playing.has(t.dataset.id)));
     // Only redraw the Deck if a button with a deck key changed state.
-    const changed = state.config.buttons.some((b) => b.deckKey != null && before.has(b.id) !== state.playing.has(b.id));
+    const changed = state.config.buttons.some((b) => Object.keys(b.deckKeys || {}).length && before.has(b.id) !== state.playing.has(b.id));
     if (changed) renderDeck();
   });
   await listen("deck-changed", (e) => {
-    state.deck = e.payload;
-    if (state.deck) state.deckError = null;
+    state.decks = e.payload;
+    deckSent.clear();
+    deckViewKey = "";
+    renderGrid();
     renderStatus();
     renderDeck();
+  });
+  // The backend changed the config itself (moving old single-deck key assignments to a deck).
+  await listen("config-changed", (e) => {
+    state.config = e.payload;
+    renderAll();
   });
   await listen("deck-error", (e) => {
     state.deckError = e.payload;
@@ -784,7 +1198,7 @@ async function init() {
 
   const s = await invoke("get_state");
   state.config = s.config;
-  state.deck = s.deck;
+  state.decks = s.decks;
   state.deckError = s.deckError;
   state.hotkeys = s.hotkeys;
   state.wayland = s.wayland;

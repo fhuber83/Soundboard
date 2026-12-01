@@ -2,6 +2,7 @@
 //! platform config directory (e.g. `~/.config/dev.soundboard.Soundboard/config.json`
 //! or `%APPDATA%\dev.soundboard.Soundboard\config.json`).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -43,9 +44,16 @@ pub struct Button {
     pub volume: f32,
     pub mode: PlayMode,
     pub looped: bool,
+    /// Keep the decoded audio in memory so playback starts without file I/O
+    /// or decoding.
+    pub cached: bool,
     /// Accelerator, e.g. `Ctrl+Shift+KeyA` (modifiers + DOM `KeyboardEvent.code`).
     pub hotkey: Option<String>,
-    /// Zero-based Stream Deck key index.
+    /// Zero-based Stream Deck key index per device serial number.
+    pub deck_keys: BTreeMap<String, u8>,
+    /// Pre-multi-deck key index (no serial). Moved into `deck_keys` by
+    /// [`Config::migrate_legacy_deck_keys`] once a deck is connected.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub deck_key: Option<u8>,
 }
 
@@ -61,7 +69,9 @@ impl Default for Button {
             volume: 1.0,
             mode: PlayMode::Restart,
             looped: false,
+            cached: false,
             hotkey: None,
+            deck_keys: BTreeMap::new(),
             deck_key: None,
         }
     }
@@ -77,6 +87,10 @@ pub struct Settings {
     pub monitor_device: Option<String>,
     pub monitor_volume: f32,
     pub stop_all_hotkey: Option<String>,
+    /// "Stop all" key per Stream Deck serial number.
+    pub deck_stop_all_keys: BTreeMap<String, u8>,
+    /// Pre-multi-deck "Stop all" key; see [`Button::deck_key`].
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub deck_stop_all_key: Option<u8>,
     pub deck_brightness: u8,
     pub video_fullscreen: bool,
@@ -92,6 +106,7 @@ impl Default for Settings {
             monitor_device: None,
             monitor_volume: 0.8,
             stop_all_hotkey: Some("Ctrl+Shift+Period".into()),
+            deck_stop_all_keys: BTreeMap::new(),
             deck_stop_all_key: None,
             deck_brightness: 70,
             video_fullscreen: false,
@@ -111,6 +126,49 @@ pub struct Config {
 impl Config {
     pub fn button(&self, id: &str) -> Option<&Button> {
         self.buttons.iter().find(|b| b.id == id)
+    }
+
+    /// Highest key index still stored in the old, serial-less format.
+    pub fn max_legacy_deck_key(&self) -> Option<u8> {
+        self.buttons
+            .iter()
+            .filter_map(|b| b.deck_key)
+            .chain(self.settings.deck_stop_all_key)
+            .max()
+    }
+
+    /// Moves serial-less key assignments (from configs written before
+    /// multi-deck support) onto the deck with `serial`. Existing assignments
+    /// on that deck win. Returns whether anything changed.
+    pub fn migrate_legacy_deck_keys(&mut self, serial: &str) -> bool {
+        let mut changed = false;
+        for b in &mut self.buttons {
+            if let Some(key) = b.deck_key.take() {
+                b.deck_keys.entry(serial.to_owned()).or_insert(key);
+                changed = true;
+            }
+        }
+        if let Some(key) = self.settings.deck_stop_all_key.take() {
+            self.settings
+                .deck_stop_all_keys
+                .entry(serial.to_owned())
+                .or_insert(key);
+            changed = true;
+        }
+        if changed {
+            // A key belongs to one owner only; the stop key wins.
+            let stop = self.settings.deck_stop_all_keys.get(serial).copied();
+            let mut used = std::collections::HashSet::new();
+            used.extend(stop);
+            for b in &mut self.buttons {
+                if let Some(&k) = b.deck_keys.get(serial)
+                    && !used.insert(k)
+                {
+                    b.deck_keys.remove(serial);
+                }
+            }
+        }
+        changed
     }
 
     pub fn load(path: &Path) -> Config {
@@ -137,5 +195,51 @@ impl Config {
         std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
         std::fs::rename(&tmp, path).context("replacing config file")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_deck_keys_load_and_migrate() {
+        let json = r#"{
+            "buttons": [
+                {"id": "a", "deckKey": 0},
+                {"id": "b", "deckKey": 2},
+                {"id": "c"}
+            ],
+            "settings": {"deckStopAllKey": 5}
+        }"#;
+        let mut cfg: Config = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.max_legacy_deck_key(), Some(5));
+        assert!(cfg.migrate_legacy_deck_keys("MINI"));
+        assert_eq!(cfg.buttons[0].deck_keys.get("MINI"), Some(&0));
+        assert_eq!(cfg.buttons[1].deck_keys.get("MINI"), Some(&2));
+        assert!(cfg.buttons[2].deck_keys.is_empty());
+        assert_eq!(cfg.settings.deck_stop_all_keys.get("MINI"), Some(&5));
+        assert_eq!(cfg.max_legacy_deck_key(), None);
+        assert!(!cfg.migrate_legacy_deck_keys("XL"));
+
+        // Legacy fields are not written back.
+        let out = serde_json::to_string(&cfg).unwrap();
+        assert!(!out.contains("\"deckKey\""));
+        assert!(!out.contains("\"deckStopAllKey\""));
+    }
+
+    #[test]
+    fn migration_keeps_existing_assignments() {
+        let json = r#"{
+            "buttons": [
+                {"id": "a", "deckKey": 1, "deckKeys": {"MINI": 3}},
+                {"id": "b", "deckKey": 3}
+            ]
+        }"#;
+        let mut cfg: Config = serde_json::from_str(json).unwrap();
+        cfg.migrate_legacy_deck_keys("MINI");
+        assert_eq!(cfg.buttons[0].deck_keys.get("MINI"), Some(&3));
+        // Key 3 was already taken by "a".
+        assert!(cfg.buttons[1].deck_keys.is_empty());
     }
 }

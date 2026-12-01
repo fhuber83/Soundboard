@@ -4,7 +4,7 @@
 //! Every sound is played on the main output and, optionally, mirrored to a
 //! "monitor" output so you can hear what you're sending to a virtual mic.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -12,6 +12,7 @@ use std::time::Duration;
 use anyhow::{Context, anyhow};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
+use rodio::buffer::SamplesBuffer;
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -27,6 +28,14 @@ pub enum AudioCmd {
         looped: bool,
     },
     StopAll,
+    /// The set of files to keep decoded in memory. Files not listed are
+    /// evicted; new ones are decoded on a background thread.
+    SetCached(Vec<PathBuf>),
+    /// Internal: a background decode finished.
+    Loaded {
+        path: PathBuf,
+        result: Result<SamplesBuffer, String>,
+    },
     Configure {
         output: Option<String>,
         monitor: Option<String>,
@@ -99,8 +108,19 @@ impl Instance {
     }
 }
 
+fn open_decoder(path: &std::path::Path) -> anyhow::Result<Decoder<std::io::BufReader<File>>> {
+    let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    Decoder::try_from(f).with_context(|| format!("decoding {}", path.display()))
+}
+
 struct Engine {
     app: AppHandle,
+    tx: Sender<AudioCmd>,
+    /// Fully decoded files; cloning a `SamplesBuffer` only bumps an `Arc`.
+    cache: HashMap<PathBuf, SamplesBuffer>,
+    /// Files that should be cached (loaded or still loading).
+    wanted: HashSet<PathBuf>,
+    loading: HashSet<PathBuf>,
     outputs: Vec<Output>,
     master: f32,
     playing: Vec<Instance>,
@@ -162,27 +182,22 @@ impl Engine {
             PlayMode::Toggle => {}
         }
 
+        let cached = self.cache.get(&path);
         let mut players = Vec::with_capacity(self.outputs.len());
         for out in &self.outputs {
-            // Each output needs its own decoder.
-            let decoder = File::open(&path)
-                .with_context(|| format!("opening {}", path.display()))
-                .and_then(|f| {
-                    Decoder::try_from(f).with_context(|| format!("decoding {}", path.display()))
-                });
-            let decoder = match decoder {
-                Ok(d) => d,
-                Err(e) => {
-                    self.error(format!("{e:#}"));
-                    return;
-                }
-            };
             let player = Player::connect_new(out.sink.mixer());
             player.set_volume(volume * self.master * out.gain);
-            if looped {
-                player.append(decoder.repeat_infinite());
+            if let Some(buf) = cached {
+                append(&player, buf.clone(), looped);
             } else {
-                player.append(decoder);
+                // Each output needs its own decoder.
+                match open_decoder(&path) {
+                    Ok(d) => append(&player, d, looped),
+                    Err(e) => {
+                        self.error(format!("{e:#}"));
+                        return;
+                    }
+                }
             }
             players.push(player);
         }
@@ -191,6 +206,62 @@ impl Engine {
             base_volume: volume,
             players,
         });
+    }
+
+    fn set_cached(&mut self, paths: Vec<PathBuf>) {
+        self.wanted = paths.into_iter().collect();
+        self.cache.retain(|p, _| self.wanted.contains(p));
+        let new: Vec<PathBuf> = self
+            .wanted
+            .iter()
+            .filter(|p| !self.cache.contains_key(*p) && !self.loading.contains(*p))
+            .cloned()
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        self.loading.extend(new.iter().cloned());
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("audio-cache".into())
+            .spawn(move || {
+                for path in new {
+                    let result = open_decoder(&path)
+                        .map(|d| d.record())
+                        .map_err(|e| format!("{e:#}"));
+                    if tx.send(AudioCmd::Loaded { path, result }).is_err() {
+                        break;
+                    }
+                }
+            });
+        if let Err(e) = spawned {
+            self.loading.clear();
+            self.error(format!("Could not start audio cache loader: {e}"));
+        }
+    }
+
+    fn loaded(&mut self, path: PathBuf, result: Result<SamplesBuffer, String>) {
+        self.loading.remove(&path);
+        if !self.wanted.contains(&path) {
+            return; // evicted while loading
+        }
+        match result {
+            Ok(buf) => {
+                let bytes = buf.len() * std::mem::size_of::<rodio::Sample>();
+                log::info!(
+                    "cached {} ({:.1} MiB, total {:.1} MiB)",
+                    path.display(),
+                    bytes as f64 / 1048576.0,
+                    (self.cache_bytes() + bytes) as f64 / 1048576.0
+                );
+                self.cache.insert(path, buf);
+            }
+            Err(e) => self.error(format!("Could not cache audio: {e}")),
+        }
+    }
+
+    fn cache_bytes(&self) -> usize {
+        self.cache.values().map(|b| b.len() * std::mem::size_of::<rodio::Sample>()).sum()
     }
 
     fn stop_id(&mut self, id: &str) {
@@ -225,18 +296,31 @@ impl Engine {
     }
 }
 
+fn append<S: Source + Send + 'static>(player: &Player, source: S, looped: bool) {
+    if looped {
+        player.append(source.repeat_infinite());
+    } else {
+        player.append(source);
+    }
+}
+
 pub fn spawn(app: AppHandle) -> Sender<AudioCmd> {
     let (tx, rx) = crossbeam_channel::unbounded();
+    let tx2 = tx.clone();
     std::thread::Builder::new()
         .name("audio".into())
-        .spawn(move || run(app, rx))
+        .spawn(move || run(app, tx2, rx))
         .expect("spawning audio thread");
     tx
 }
 
-fn run(app: AppHandle, rx: Receiver<AudioCmd>) {
+fn run(app: AppHandle, tx: Sender<AudioCmd>, rx: Receiver<AudioCmd>) {
     let mut engine = Engine {
         app,
+        tx,
+        cache: HashMap::new(),
+        wanted: HashSet::new(),
+        loading: HashSet::new(),
         outputs: Vec::new(),
         master: 1.0,
         playing: Vec::new(),
@@ -254,6 +338,8 @@ fn run(app: AppHandle, rx: Receiver<AudioCmd>) {
                 mode,
                 looped,
             }) => engine.play(id, path, volume, mode, looped),
+            Ok(AudioCmd::SetCached(paths)) => engine.set_cached(paths),
+            Ok(AudioCmd::Loaded { path, result }) => engine.loaded(path, result),
             Ok(AudioCmd::StopAll) => {
                 engine.playing.iter().for_each(Instance::stop);
                 engine.playing.clear();

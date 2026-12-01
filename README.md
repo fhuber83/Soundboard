@@ -20,8 +20,9 @@ Built with [Tauri 2](https://tauri.app) (Rust backend, plain HTML/JS UI).
     shortcuts. You can rebind them later under Settings → *Configure in
     desktop…* or in your desktop's shortcut settings.
 - **Stream Deck** via [`elgato-streamdeck`](https://github.com/OpenActionAPI/rust-elgato-streamdeck)
-  (hidapi). Hot-plug support. Keys show the button's color, icon and label,
-  and get a white frame while playing. One key can act as "Stop all".
+  (hidapi). Hot-plug support, and several decks can be used at once. Keys
+  show the button's color, icon and label, and get a white frame while
+  playing. One key per deck can act as "Stop all".
   Supported: every model with LCD keys that `elgato-streamdeck` knows:
   Original/V2/MK.2, Mini/Mini MK.2, XL/XL V2, Plus, Plus XL, Neo, and the
   module variants. The Pedal has no displays and isn't supported yet.
@@ -92,8 +93,20 @@ Linux (deb, rpm, AppImage) and Windows (NSIS, MSI) packages.
 - **Windows**: quit the official Elgato Stream Deck app first. It holds the
   device exclusively.
 
-Assign keys in a button's editor (*Stream Deck key*). The "Stop all" key is
-set in Settings.
+While a deck is connected, the main window is split: the library of sounds
+on the left, a live picture of each connected deck on the right. Drag a
+sound onto a key to assign it. Drag a key onto another key to move it (on
+the same deck, the two swap), and hold Ctrl to copy it to another deck
+instead of moving it. Drop a key back on the library to clear it, drag the
+red *Stop all* chip onto a key to make it the stop key, or drop files from
+your file manager straight onto a key. Clicking a key plays it and
+right-clicking edits it. The divider between the two panes can be dragged.
+
+Keys can also be assigned in a button's editor (*Stream Deck key*). With
+several decks connected, the editor shows one picker per deck, and a button can sit on any
+of them (or on several). Assignments are stored per deck serial number, so
+they survive replugging and stay put while a deck is unplugged. The "Stop
+all" key is set per deck in Settings.
 
 ## Routing sounds into voice chat (virtual mic)
 
@@ -139,7 +152,7 @@ src-tauri/src/
   config.rs            config model + atomic JSON persistence
   audio.rs             rodio/cpal engine thread (main + monitor output)
   hotkeys.rs           global-shortcut plugin / XDG portal backends
-  deck.rs              Stream Deck thread (hot-plug, input, key images)
+  deck.rs              Stream Deck threads (hot-plug manager + one per deck)
   media_server.rs      loopback HTTP server with range support for <video>
 ```
 

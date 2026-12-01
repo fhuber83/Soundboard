@@ -47,6 +47,9 @@ struct VideoRequest {
     looped: bool,
     toggle: bool,
     close_on_end: bool,
+    /// Whether the window is (being) made fullscreen; the page waits for the
+    /// viewport to reach full size before showing the first frame.
+    fullscreen: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -60,16 +63,16 @@ pub fn dispatch(app: &AppHandle, action: &Action) {
     }
 }
 
-pub fn deck_key_pressed(app: &AppHandle, key: u8) {
+pub fn deck_key_pressed(app: &AppHandle, serial: &str, key: u8) {
     let state = app.state::<AppState>();
     let action = {
         let cfg = state.config.read().unwrap();
-        if cfg.settings.deck_stop_all_key == Some(key) {
+        if cfg.settings.deck_stop_all_keys.get(serial) == Some(&key) {
             Some(Action::StopAll)
         } else {
             cfg.buttons
                 .iter()
-                .find(|b| b.deck_key == Some(key))
+                .find(|b| b.deck_keys.get(serial) == Some(&key))
                 .map(|b| Action::Button(b.id.clone()))
         }
     };
@@ -141,6 +144,7 @@ fn play_video(app: &AppHandle, button: &Button, settings: &config::Settings) {
         looped: button.looped,
         toggle: button.mode == PlayMode::Toggle,
         close_on_end: settings.video_close_on_end,
+        fullscreen: settings.video_fullscreen,
     };
     let fullscreen = settings.video_fullscreen;
     let on_top = settings.video_always_on_top;
@@ -153,14 +157,33 @@ fn play_video(app: &AppHandle, button: &Button, settings: &config::Settings) {
             return;
         }
         *app2.state::<AppState>().pending_video.lock().unwrap() = Some(req);
-        let built =
+        let mut builder =
             WebviewWindowBuilder::new(&app2, VIDEO_WINDOW, WebviewUrl::App("video.html".into()))
                 .title("Soundboard – Video")
                 .inner_size(960.0, 540.0)
                 .fullscreen(fullscreen)
                 .always_on_top(on_top)
-                .focused(false)
-                .build();
+                .focused(false);
+        // Create a fullscreen window at the monitor's size right away. Otherwise
+        // it is created at 960x540 and then grows, and the web view draws the
+        // first frames into the small top-left area before it catches up.
+        if fullscreen && let Some(m) = video_monitor(&app2) {
+            let size = m.size().to_logical::<f64>(m.scale_factor());
+            let pos = m.position().to_logical::<f64>(m.scale_factor());
+            log::info!(
+                "video window: monitor {:?} {}x{} @ {},{} (scale {})",
+                m.name(),
+                size.width,
+                size.height,
+                pos.x,
+                pos.y,
+                m.scale_factor()
+            );
+            builder = builder
+                .inner_size(size.width, size.height)
+                .position(pos.x, pos.y);
+        }
+        let built = builder.build();
         if let Err(e) = built {
             log::error!("could not open video window: {e}");
             let _ = app2.emit("app-error", format!("Could not open video window: {e}"));
@@ -211,6 +234,13 @@ fn apply_config(app: &AppHandle) {
         master: s.master_volume,
         monitor_volume: s.monitor_volume,
     });
+    let _ = state.audio.send(AudioCmd::SetCached(
+        cfg.buttons
+            .iter()
+            .filter(|b| b.cached && b.kind == MediaKind::Audio && !b.path.is_empty())
+            .map(|b| PathBuf::from(&b.path))
+            .collect(),
+    ));
     let _ = state
         .deck_tx
         .send(DeckCmd::SetBrightness(s.deck_brightness));
@@ -226,6 +256,39 @@ fn apply_config(app: &AppHandle) {
     }
 }
 
+/// Configs from before multi-deck support store key indices without a deck
+/// serial. Once a deck is connected, assign them to the smallest connected
+/// deck they fit on (single-deck setups keep their layout), save, and tell
+/// the UI.
+pub fn migrate_legacy_deck_keys(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let decks = state.deck.info.lock().unwrap().clone();
+    let migrated = {
+        let mut cfg = state.config.write().unwrap();
+        let Some(max_key) = cfg.max_legacy_deck_key() else {
+            return;
+        };
+        let Some(target) = decks
+            .iter()
+            .filter(|d| d.key_count > max_key)
+            .min_by_key(|d| d.key_count)
+        else {
+            return;
+        };
+        cfg.migrate_legacy_deck_keys(&target.serial);
+        log::info!(
+            "assigned Stream Deck keys from the old config format to {} ({})",
+            target.model,
+            target.serial
+        );
+        if let Err(e) = cfg.save(&state.config_path) {
+            log::error!("saving migrated config: {e:#}");
+        }
+        cfg.clone()
+    };
+    let _ = app.emit("config-changed", migrated);
+}
+
 // ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
@@ -234,7 +297,7 @@ fn apply_config(app: &AppHandle) {
 #[serde(rename_all = "camelCase")]
 struct InitialState {
     config: Config,
-    deck: Option<DeckInfo>,
+    decks: Vec<DeckInfo>,
     deck_error: Option<String>,
     hotkeys: HotkeyStatus,
     platform: &'static str,
@@ -246,7 +309,7 @@ struct InitialState {
 fn get_state(state: tauri::State<AppState>) -> InitialState {
     InitialState {
         config: state.config.read().unwrap().clone(),
-        deck: state.deck.info.lock().unwrap().clone(),
+        decks: state.deck.info.lock().unwrap().clone(),
         deck_error: state.deck.last_error.lock().unwrap().clone(),
         hotkeys: state.hotkeys.status(),
         platform: std::env::consts::OS,
@@ -266,6 +329,8 @@ fn save_config(
         .map_err(|e| format!("{e:#}"))?;
     *state.config.write().unwrap() = config;
     apply_config(&app);
+    // A UI that loaded before the migration may send the old format back.
+    migrate_legacy_deck_keys(&app);
     Ok(())
 }
 
@@ -299,7 +364,11 @@ struct KeyImage {
 }
 
 #[tauri::command]
-fn deck_set_images(state: tauri::State<AppState>, images: Vec<KeyImage>) -> Result<(), String> {
+fn deck_set_images(
+    state: tauri::State<AppState>,
+    serial: String,
+    images: Vec<KeyImage>,
+) -> Result<(), String> {
     let mut decoded = Vec::with_capacity(images.len());
     for img in images {
         let image = match img.png {
@@ -316,7 +385,10 @@ fn deck_set_images(state: tauri::State<AppState>, images: Vec<KeyImage>) -> Resu
     }
     state
         .deck_tx
-        .send(DeckCmd::SetImages(decoded))
+        .send(DeckCmd::SetImages {
+            serial,
+            images: decoded,
+        })
         .map_err(|e| e.to_string())
 }
 
@@ -334,6 +406,15 @@ fn ui_log(level: String, message: String) {
 #[tauri::command]
 fn configure_desktop_shortcuts(app: AppHandle) -> Result<(), String> {
     hotkeys::configure(&app)
+}
+
+/// The monitor the fullscreen video will most likely land on: the one showing
+/// the main window, else the primary one, else the first one.
+fn video_monitor(app: &AppHandle) -> Option<tauri::Monitor> {
+    app.get_webview_window("main")
+        .and_then(|w| w.current_monitor().ok().flatten())
+        .or_else(|| app.primary_monitor().ok().flatten())
+        .or_else(|| app.available_monitors().ok()?.into_iter().next())
 }
 
 #[tauri::command]
