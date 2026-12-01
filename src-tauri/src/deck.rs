@@ -135,7 +135,9 @@ fn run(app: AppHandle, rx: Receiver<DeckCmd>, mut brightness: u8) {
                         let (app2, gone, serial2) = (app.clone(), gone_tx.clone(), serial.clone());
                         let spawned = std::thread::Builder::new()
                             .name(format!("streamdeck-{serial}"))
-                            .spawn(move || worker(app2, deck, kind, serial2, wrx, gone, brightness));
+                            .spawn(move || {
+                                worker(app2, deck, kind, serial2, wrx, gone, brightness)
+                            });
                         match spawned {
                             Ok(_) => {
                                 workers.insert(serial.clone(), tx);
@@ -160,7 +162,8 @@ fn run(app: AppHandle, rx: Receiver<DeckCmd>, mut brightness: u8) {
             }
             // Forget errors of decks that were unplugged.
             errors.retain(|serial, _| present.contains(serial));
-            let err = (!errors.is_empty()).then(|| errors.values().cloned().collect::<Vec<_>>().join("\n"));
+            let err = (!errors.is_empty())
+                .then(|| errors.values().cloned().collect::<Vec<_>>().join("\n"));
             set_error(&app, err);
             if changed {
                 set_info(&app, &infos);

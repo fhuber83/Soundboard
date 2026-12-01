@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
-use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::buffer::SamplesBuffer;
+use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -261,7 +261,10 @@ impl Engine {
     }
 
     fn cache_bytes(&self) -> usize {
-        self.cache.values().map(|b| b.len() * std::mem::size_of::<rodio::Sample>()).sum()
+        self.cache
+            .values()
+            .map(|b| b.len() * std::mem::size_of::<rodio::Sample>())
+            .sum()
     }
 
     fn stop_id(&mut self, id: &str) {

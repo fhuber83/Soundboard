@@ -67,6 +67,9 @@ impl MediaServer {
     }
 
     fn handle(&self, stream: TcpStream) -> std::io::Result<()> {
+        // The header and the body are separate writes; don't let Nagle hold
+        // back the first body bytes waiting for an ACK.
+        stream.set_nodelay(true)?;
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut out = stream;
         let mut request_line = String::new();
