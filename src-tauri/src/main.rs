@@ -201,7 +201,7 @@ fn apply_config(app: &AppHandle) {
         v.send(VideoCmd::SetPreloads(
             cfg.buttons
                 .iter()
-                .filter(|b| b.kind == MediaKind::Video && !b.path.is_empty())
+                .filter(|b| s.video_preload && b.kind == MediaKind::Video && !b.path.is_empty())
                 .map(|b| PathBuf::from(&b.path))
                 .collect(),
         ));

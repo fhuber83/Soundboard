@@ -25,6 +25,11 @@ tauri-plugin-single-instance = "2"
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "vulkan", "dx12", "gles", "parking_lot"] }
 winit = "0.30"
 
+[features]
+# Link the FFmpeg built by scripts/build-ffmpeg.sh statically (Linux release
+# builds; set PKG_CONFIG_PATH to its lib/pkgconfig).
+static-ffmpeg = ["ffmpeg-next/static"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

@@ -1,0 +1,12 @@
+{
+  "bundle": {
+    "linux": {
+      "deb": {
+        "depends": ["libva2", "libva-drm2", "zlib1g"]
+      },
+      "rpm": {
+        "depends": ["libva", "zlib"]
+      }
+    }
+  }
+}

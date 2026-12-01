@@ -13,8 +13,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
+            features: --features static-ffmpeg
           - os: windows-latest
+            features: ""
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -23,7 +25,21 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libudev-dev libasound2-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev clang pkg-config
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libudev-dev libasound2-dev libva-dev zlib1g-dev nasm clang pkg-config
+
+      # Static, trimmed LGPL build linked into the binary, so the packages
+      # run on any recent distro (scripts/build-ffmpeg.sh).
+      - name: Cache FFmpeg (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/ffmpeg-static
+          key: ffmpeg-static-${{ runner.os }}-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+      - name: FFmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          scripts/build-ffmpeg.sh
+          echo "PKG_CONFIG_PATH=$PWD/src-tauri/ffmpeg-static/lib/pkgconfig" >> "$GITHUB_ENV"
 
       # Shared LGPL build; the DLLs are bundled next to the exe
       # (src-tauri/tauri.windows.conf.json).
@@ -45,8 +61,8 @@ jobs:
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
 
-      - run: cargo test --manifest-path src-tauri/Cargo.toml
-      - run: cargo tauri build
+      - run: cargo test --manifest-path src-tauri/Cargo.toml ${{ matrix.features }}
+      - run: cargo tauri build ${{ matrix.features }}
 
       - uses: actions/upload-artifact@v4
         with:

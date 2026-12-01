@@ -96,6 +96,9 @@ pub struct Settings {
     pub video_fullscreen: bool,
     pub video_always_on_top: bool,
     pub video_close_on_end: bool,
+    /// Keep button videos opened with their decoder ready: instant start,
+    /// but each holds a decoder (GPU memory with hardware decoding).
+    pub video_preload: bool,
 }
 
 impl Default for Settings {
@@ -112,6 +115,7 @@ impl Default for Settings {
             video_fullscreen: false,
             video_always_on_top: true,
             video_close_on_end: true,
+            video_preload: true,
         }
     }
 }

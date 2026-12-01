@@ -33,7 +33,9 @@ Built with [Tauri 2](https://tauri.app) (Rust backend, plain HTML/JS UI).
   optional) that you can capture in OBS or put on a second screen. They are
   decoded with FFmpeg on the GPU (CUDA/VAAPI/Vulkan on Linux, D3D11VA/DXVA2
   on Windows, CPU as fallback), and their sound goes to the same output and
-  monitor devices as audio buttons.
+  monitor devices as audio buttons. Button videos are preloaded so they start
+  instantly; turn this off in Settings to save memory (they then start in
+  about 20–50 ms).
 - **Command line**: `soundboard --trigger "Airhorn"` / `soundboard --stop-all`
   sends the command to the running instance. Use this to bind keys in
   compositors without the portal (Sway, …), in scripts, or in macro tools.
@@ -51,6 +53,15 @@ Building also needs clang (for the FFmpeg bindings) and the FFmpeg libraries.
 | Arch / CachyOS | `webkit2gtk-4.1 ffmpeg clang` |
 | Debian / Ubuntu | `libwebkit2gtk-4.1-dev libudev-dev libasound2-dev librsvg2-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev clang pkg-config` |
 | Fedora | `webkit2gtk4.1-devel systemd-devel alsa-lib-devel ffmpeg-free-devel clang` |
+
+Release builds for Linux link a trimmed FFmpeg statically, so the packages
+run on any recent distro. Build it once (needs `nasm`, `libva-dev`/`libva`,
+zlib headers and git) and enable the feature:
+
+```sh
+scripts/build-ffmpeg.sh        # into src-tauri/ffmpeg-static/
+PKG_CONFIG_PATH=$PWD/src-tauri/ffmpeg-static/lib/pkgconfig cargo tauri build --features static-ffmpeg
+```
 
 For hardware video decoding you need the usual driver bits: VA-API drivers
 (`intel-media-driver`, Mesa) on Intel/AMD, the proprietary driver on NVIDIA.

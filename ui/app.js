@@ -1051,6 +1051,7 @@ async function openSettings() {
   formSettings.videoFullscreen.checked = !!s.videoFullscreen;
   formSettings.videoAlwaysOnTop.checked = !!s.videoAlwaysOnTop;
   formSettings.videoCloseOnEnd.checked = !!s.videoCloseOnEnd;
+  formSettings.videoPreload.checked = !!s.videoPreload;
   settingsStopKeys = { ...(s.deckStopAllKeys || {}) };
   renderSettingsDeckPicker();
 
@@ -1084,6 +1085,7 @@ dlgSettings.addEventListener("close", () => {
   s.videoFullscreen = formSettings.videoFullscreen.checked;
   s.videoAlwaysOnTop = formSettings.videoAlwaysOnTop.checked;
   s.videoCloseOnEnd = formSettings.videoCloseOnEnd.checked;
+  s.videoPreload = formSettings.videoPreload.checked;
   s.deckStopAllKeys = settingsStopKeys;
   for (const [serial, key] of Object.entries(settingsStopKeys)) {
     for (const b of state.config.buttons) if (deckKeyOf(b, serial) === key) delete b.deckKeys[serial];
