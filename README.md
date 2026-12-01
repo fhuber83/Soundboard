@@ -30,7 +30,10 @@ Built with [Tauri 2](https://tauri.app) (Rust backend, plain HTML/JS UI).
   sounds to a virtual mic for Discord/OBS and hear them on your headphones at
   the same time.
 - Videos open in a separate black window (fullscreen and always-on-top are
-  optional) that you can capture in OBS or put on a second screen.
+  optional) that you can capture in OBS or put on a second screen. They are
+  decoded with FFmpeg on the GPU (CUDA/VAAPI/Vulkan on Linux, D3D11VA/DXVA2
+  on Windows, CPU as fallback), and their sound goes to the same output and
+  monitor devices as audio buttons.
 - **Command line**: `soundboard --trigger "Airhorn"` / `soundboard --stop-all`
   sends the command to the running instance. Use this to bind keys in
   compositors without the portal (Sway, …), in scripts, or in macro tools.
@@ -39,19 +42,26 @@ Built with [Tauri 2](https://tauri.app) (Rust backend, plain HTML/JS UI).
 
 Prerequisites: Rust (stable) and the Tauri CLI (`cargo install tauri-cli --version "^2" --locked`).
 
-**Linux** also needs the WebKitGTK/GStreamer development packages:
+Building also needs clang (for the FFmpeg bindings) and the FFmpeg libraries.
+
+**Linux** packages:
 
 | Distro | Packages |
 |---|---|
-| Arch / CachyOS | `webkit2gtk-4.1 gst-plugins-good gst-plugins-bad gst-libav` |
-| Debian / Ubuntu | `libwebkit2gtk-4.1-dev libudev-dev libasound2-dev librsvg2-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav` |
-| Fedora | `webkit2gtk4.1-devel systemd-devel alsa-lib-devel gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-libav` |
+| Arch / CachyOS | `webkit2gtk-4.1 ffmpeg clang` |
+| Debian / Ubuntu | `libwebkit2gtk-4.1-dev libudev-dev libasound2-dev librsvg2-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev clang pkg-config` |
+| Fedora | `webkit2gtk4.1-devel systemd-devel alsa-lib-devel ffmpeg-free-devel clang` |
 
-The GStreamer plugins are what WebKitGTK uses to play videos. Without
-`gst-libav`/openh264, H.264 videos won't play.
+For hardware video decoding you need the usual driver bits: VA-API drivers
+(`intel-media-driver`, Mesa) on Intel/AMD, the proprietary driver on NVIDIA.
+Set `SOUNDBOARD_HWDEC=cuda|vaapi|vulkan|d3d11va|dxva2|none` to pick a
+decoder or turn hardware decoding off; the log shows which one is used.
 
-**Windows** needs the MSVC build tools and WebView2. WebView2 is preinstalled
-on Windows 10/11.
+**Windows** needs the MSVC build tools, WebView2 (preinstalled on Windows
+10/11) and a shared FFmpeg build: extract e.g. `win64-lgpl-shared` from
+BtbN/FFmpeg-Builds to `src-tauri/ffmpeg/` and set `FFMPEG_DIR` to that
+folder. The installers bundle its DLLs next to `soundboard.exe`; for
+`cargo run`, put `src-tauri/ffmpeg/bin` on `PATH`.
 
 ```sh
 cargo tauri dev      # run with auto-rebuild on changes
@@ -126,7 +136,7 @@ Helvum).
 Windows: install a virtual audio cable (e.g. VB-CABLE), choose *CABLE Input*
 as the output device and your headphones as the monitor.
 
-Note: video audio is played by the WebView on the system default device.
+Video soundtracks take the same route, so they reach the virtual mic too.
 
 ## Configuration
 
@@ -146,19 +156,20 @@ e.g. `Ctrl+Alt+Digit1`, `Shift+F13`, `Numpad7`.
 ```
 ui/                    plain HTML/CSS/JS (no bundler), uses window.__TAURI__
   index.html, app.js   main window: grid, editor, settings, Stream Deck key rendering
-  video.html, video.js video player window
 src-tauri/src/
-  main.rs              app state, commands, triggering, CLI, video window
+  main.rs              app state, commands, triggering, CLI
   config.rs            config model + atomic JSON persistence
   audio.rs             rodio/cpal engine thread (main + monitor output)
   hotkeys.rs           global-shortcut plugin / XDG portal backends
   deck.rs              Stream Deck threads (hot-plug manager + one per deck)
-  media_server.rs      loopback HTTP server with range support for <video>
+  video/mod.rs         video player thread: winit window + wgpu renderer
+  video/decode.rs      FFmpeg demuxing/decoding (hardware accelerated)
 ```
 
-Why the media server? WebKitGTK can't stream `<video>` from Tauri's custom
-`asset://` protocol. Videos are served from `127.0.0.1` instead, behind
-random per-file tokens. Only files assigned to buttons can be fetched.
+The video player runs its own winit event loop on a separate thread. Frames
+are decoded on the GPU, copied to system memory as NV12 and converted to RGB
+in a shader. The soundtrack is fed into the audio engine as a live stream;
+its playback position is the clock that frames are timed against.
 
 Key images for the Stream Deck are drawn in the UI on a `<canvas>`, so they
 use the same fonts as the app. The backend scales them to the device's

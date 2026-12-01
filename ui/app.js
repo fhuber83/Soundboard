@@ -933,7 +933,7 @@ function readEditor() {
   };
 }
 
-// Caching only applies to audio (video plays in the web view).
+// Caching only applies to audio (videos are streamed from disk).
 function updateCachedRow() {
   $("#cached-row").hidden = formEdit.kind.value !== "audio";
 }

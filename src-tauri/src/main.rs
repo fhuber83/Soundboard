@@ -5,23 +5,23 @@ mod audio;
 mod config;
 mod deck;
 mod hotkeys;
-mod media_server;
+mod video;
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Mutex, RwLock};
 
 use base64::Engine as _;
 use crossbeam_channel::Sender;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 
 use audio::AudioCmd;
 use config::{Button, Config, MediaKind, PlayMode};
 use deck::{DeckCmd, DeckInfo, DeckState};
 use hotkeys::{Action, HotkeyStatus, Hotkeys};
+use video::VideoCmd;
 
 pub const APP_ID: &str = "dev.soundboard.Soundboard";
-const VIDEO_WINDOW: &str = "video";
 
 type Binding = (String, Action, String);
 
@@ -33,33 +33,7 @@ pub struct AppState {
     pub deck: DeckState,
     pub hotkeys: Hotkeys,
     bindings: Mutex<Option<Vec<Binding>>>,
-    video: Mutex<VideoSlot>,
-    media: Option<Arc<media_server::MediaServer>>,
-}
-
-/// Hand-over between the backend and the (long-lived, usually hidden) video
-/// window. Until the page has registered its event listeners (signalled by
-/// its `take_pending_video` call), requests are parked in `pending` instead of
-/// being emitted, so none get lost while the window is still loading.
-#[derive(Default)]
-struct VideoSlot {
-    ready: bool,
-    pending: Option<VideoRequest>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct VideoRequest {
-    id: String,
-    path: String,
-    url: String,
-    volume: f32,
-    looped: bool,
-    toggle: bool,
-    close_on_end: bool,
-    /// Whether the window is (being) made fullscreen; the page waits for the
-    /// viewport to reach full size before showing the first frame.
-    fullscreen: bool,
+    video: Option<video::VideoPlayer>,
 }
 
 // ---------------------------------------------------------------------------
@@ -129,104 +103,33 @@ fn stop_all(app: &AppHandle) {
     let state = app.state::<AppState>();
     let _ = state.audio.send(AudioCmd::StopAll);
     let close = state.config.read().unwrap().settings.video_close_on_end;
-    state.video.lock().unwrap().pending = None;
-    if let Some(win) = app.get_webview_window(VIDEO_WINDOW) {
-        // The page blanks the video and then hides the window itself (via
-        // `video_finished`), so no stale frame is shown when it reappears.
-        let _ = win.emit("video-stop", close);
+    if let Some(v) = &state.video {
+        v.send(VideoCmd::Stop { close });
     }
 }
 
 fn play_video(app: &AppHandle, button: &Button, settings: &config::Settings) {
-    let Some(media) = app.state::<AppState>().media.clone() else {
-        let _ = app.emit(
-            "app-error",
-            "Video playback is unavailable (media server failed to start)",
-        );
+    let state = app.state::<AppState>();
+    let Some(video) = &state.video else {
+        let _ = app.emit("app-error", "Video playback is unavailable");
         return;
     };
-    let req = VideoRequest {
+    // Go fullscreen on the monitor showing the main window.
+    let monitor = app
+        .get_webview_window("main")
+        .and_then(|w| w.current_monitor().ok().flatten())
+        .map(|m| (m.position().x, m.position().y));
+    video.send(VideoCmd::Play(video::PlayRequest {
         id: button.id.clone(),
-        path: button.path.clone(),
-        url: media.url_for(std::path::Path::new(&button.path)),
-        volume: (button.volume * settings.master_volume).clamp(0.0, 1.0),
+        path: PathBuf::from(&button.path),
+        volume: button.volume,
         looped: button.looped,
         toggle: button.mode == PlayMode::Toggle,
-        close_on_end: settings.video_close_on_end,
         fullscreen: settings.video_fullscreen,
-    };
-    let fullscreen = settings.video_fullscreen;
-    let on_top = settings.video_always_on_top;
-    let app2 = app.clone();
-    // Window creation must happen on the main thread (deadlocks on Windows otherwise).
-    let _ = app.run_on_main_thread(move || {
-        let Some(win) = ensure_video_window(&app2, fullscreen, on_top) else {
-            return;
-        };
-        // The window is shown by the page (`video_show`) once the first frame
-        // is decoded; apply settings that may have changed while it was hidden.
-        if win.is_fullscreen().ok() != Some(fullscreen) {
-            let _ = win.set_fullscreen(fullscreen);
-        }
-        let _ = win.set_always_on_top(on_top);
-        let state = app2.state::<AppState>();
-        let mut slot = state.video.lock().unwrap();
-        if slot.ready {
-            drop(slot);
-            let _ = win.emit("video-play", req);
-        } else {
-            slot.pending = Some(req);
-        }
-    });
-}
-
-/// Returns the video window, creating it hidden if needed. The window lives
-/// for the whole session (closing only hides it) so later plays skip the
-/// WebView start-up. Must run on the main thread.
-fn ensure_video_window(
-    app: &AppHandle,
-    fullscreen: bool,
-    on_top: bool,
-) -> Option<tauri::WebviewWindow> {
-    if let Some(win) = app.get_webview_window(VIDEO_WINDOW) {
-        return Some(win);
-    }
-    let mut builder =
-        WebviewWindowBuilder::new(app, VIDEO_WINDOW, WebviewUrl::App("video.html".into()))
-            .title("Soundboard – Video")
-            .inner_size(960.0, 540.0)
-            .fullscreen(fullscreen)
-            .always_on_top(on_top)
-            .background_color(tauri::window::Color(0, 0, 0, 255))
-            .visible(false)
-            .focused(false);
-    // Create a fullscreen window at the monitor's size right away. Otherwise
-    // it is created at 960x540 and then grows, and the web view draws the
-    // first frames into the small top-left area before it catches up.
-    if fullscreen && let Some(m) = video_monitor(app) {
-        let size = m.size().to_logical::<f64>(m.scale_factor());
-        let pos = m.position().to_logical::<f64>(m.scale_factor());
-        log::info!(
-            "video window: monitor {:?} {}x{} @ {},{} (scale {})",
-            m.name(),
-            size.width,
-            size.height,
-            pos.x,
-            pos.y,
-            m.scale_factor()
-        );
-        builder = builder
-            .inner_size(size.width, size.height)
-            .position(pos.x, pos.y);
-    }
-    match builder.build() {
-        Ok(win) => Some(win),
-        Err(e) => {
-            log::error!("could not open video window: {e}");
-            let _ = app.emit("app-error", format!("Could not open video window: {e}"));
-            None
-        }
-    }
+        on_top: settings.video_always_on_top,
+        close_on_end: settings.video_close_on_end,
+        monitor,
+    }));
 }
 
 // ---------------------------------------------------------------------------
@@ -293,16 +196,15 @@ fn apply_config(app: &AppHandle) {
         hotkeys::apply(app, bindings);
     }
 
-    // Pre-create the (hidden) video window so the first video starts fast.
-    if state.media.is_some() && cfg.buttons.iter().any(|b| b.kind == MediaKind::Video) {
-        let (fullscreen, on_top) = (s.video_fullscreen, s.video_always_on_top);
-        let app2 = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            if let Some(win) = ensure_video_window(&app2, fullscreen, on_top) {
-                // Lost if the page is still loading; it then asks by itself.
-                let _ = win.emit("video-preload", ());
-            }
-        });
+    // Keep the first few button videos opened for an instant start.
+    if let Some(v) = &state.video {
+        v.send(VideoCmd::SetPreloads(
+            cfg.buttons
+                .iter()
+                .filter(|b| b.kind == MediaKind::Video && !b.path.is_empty())
+                .map(|b| PathBuf::from(&b.path))
+                .collect(),
+        ));
     }
 }
 
@@ -458,59 +360,6 @@ fn configure_desktop_shortcuts(app: AppHandle) -> Result<(), String> {
     hotkeys::configure(&app)
 }
 
-/// The monitor the fullscreen video will most likely land on: the one showing
-/// the main window, else the primary one, else the first one.
-fn video_monitor(app: &AppHandle) -> Option<tauri::Monitor> {
-    app.get_webview_window("main")
-        .and_then(|w| w.current_monitor().ok().flatten())
-        .or_else(|| app.primary_monitor().ok().flatten())
-        .or_else(|| app.available_monitors().ok()?.into_iter().next())
-}
-
-#[tauri::command]
-fn take_pending_video(state: tauri::State<AppState>) -> Option<VideoRequest> {
-    let mut slot = state.video.lock().unwrap();
-    slot.ready = true;
-    slot.pending.take()
-}
-
-/// How many button videos the video page keeps loaded at once.
-const MAX_PRELOADED_VIDEOS: usize = 8;
-
-/// URLs of the videos the video page keeps loaded for an instant start.
-#[tauri::command]
-fn video_preloads(state: tauri::State<AppState>) -> Vec<String> {
-    let Some(media) = &state.media else {
-        return Vec::new();
-    };
-    state
-        .config
-        .read()
-        .unwrap()
-        .buttons
-        .iter()
-        .filter(|b| b.kind == MediaKind::Video && !b.path.is_empty())
-        .take(MAX_PRELOADED_VIDEOS)
-        .map(|b| media.url_for(std::path::Path::new(&b.path)))
-        .collect()
-}
-
-/// Called by the video page once the first frame is ready to be drawn.
-#[tauri::command]
-fn video_show(app: AppHandle) {
-    if let Some(win) = app.get_webview_window(VIDEO_WINDOW) {
-        let _ = win.show();
-    }
-}
-
-/// Hides the video window; it is kept alive for the next video.
-#[tauri::command]
-fn video_finished(app: AppHandle) {
-    if let Some(win) = app.get_webview_window(VIDEO_WINDOW) {
-        let _ = win.hide();
-    }
-}
-
 #[tauri::command]
 async fn pick_files(app: AppHandle, multiple: bool, images: bool) -> Vec<String> {
     use tauri_plugin_dialog::DialogExt;
@@ -621,18 +470,18 @@ fn main() {
             log::info!("config: {}", config_path.display());
 
             let (deck_tx, deck_rx) = crossbeam_channel::unbounded();
+            let audio_tx = audio::spawn(handle.clone());
             let brightness = config.settings.deck_brightness;
             app.manage(AppState {
                 config: RwLock::new(config),
                 config_path,
-                audio: audio::spawn(handle.clone()),
+                audio: audio_tx.clone(),
                 deck_tx,
                 deck: DeckState::default(),
                 hotkeys: Hotkeys::default(),
                 bindings: Mutex::new(None),
-                video: Mutex::new(VideoSlot::default()),
-                media: media_server::MediaServer::start()
-                    .inspect_err(|e| log::error!("media server failed to start: {e}"))
+                video: video::VideoPlayer::spawn(handle.clone(), audio_tx)
+                    .inspect_err(|e| log::error!("video player failed to start: {e:#}"))
                     .ok(),
             });
             deck::start(handle.clone(), deck_rx, brightness);
@@ -646,24 +495,6 @@ fn main() {
             if window.label() == "main" && matches!(event, WindowEvent::CloseRequested { .. }) {
                 window.app_handle().exit(0);
             }
-            if window.label() == VIDEO_WINDOW {
-                match event {
-                    // Keep the video window alive (hidden) for fast restarts.
-                    WindowEvent::CloseRequested { api, .. } => {
-                        api.prevent_close();
-                        let _ = window.emit("video-stop", true);
-                    }
-                    WindowEvent::Destroyed => {
-                        *window
-                            .app_handle()
-                            .state::<AppState>()
-                            .video
-                            .lock()
-                            .unwrap() = VideoSlot::default();
-                    }
-                    _ => {}
-                }
-            }
         })
         .invoke_handler(tauri::generate_handler![
             get_state,
@@ -673,12 +504,8 @@ fn main() {
             preview,
             stop_all_cmd,
             deck_set_images,
-            take_pending_video,
             ui_log,
             configure_desktop_shortcuts,
-            video_show,
-            video_preloads,
-            video_finished,
             pick_files,
         ])
         .build(tauri::generate_context!())

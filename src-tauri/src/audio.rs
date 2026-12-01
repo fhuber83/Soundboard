@@ -6,7 +6,10 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
+use std::num::NonZero;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
@@ -26,6 +29,13 @@ pub enum AudioCmd {
         volume: f32,
         mode: PlayMode,
         looped: bool,
+    },
+    /// Plays live PCM produced elsewhere (a video's soundtrack) on every
+    /// output, like a sound button.
+    PlayStream {
+        id: String,
+        volume: f32,
+        stream: AudioStream,
     },
     StopAll,
     /// The set of files to keep decoded in memory. Files not listed are
@@ -208,6 +218,26 @@ impl Engine {
         });
     }
 
+    fn play_stream(&mut self, id: String, volume: f32, stream: AudioStream) {
+        let players: Vec<Player> = self
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(i, out)| {
+                let player = Player::connect_new(out.sink.mixer());
+                player.set_volume(volume * self.master * out.gain);
+                player.append(stream.reader(i));
+                player
+            })
+            .collect();
+        stream.attached(players.len());
+        self.playing.push(Instance {
+            id,
+            base_volume: volume,
+            players,
+        });
+    }
+
     fn set_cached(&mut self, paths: Vec<PathBuf>) {
         self.wanted = paths.into_iter().collect();
         self.cache.retain(|p, _| self.wanted.contains(p));
@@ -341,6 +371,9 @@ fn run(app: AppHandle, tx: Sender<AudioCmd>, rx: Receiver<AudioCmd>) {
                 mode,
                 looped,
             }) => engine.play(id, path, volume, mode, looped),
+            Ok(AudioCmd::PlayStream { id, volume, stream }) => {
+                engine.play_stream(id, volume, stream)
+            }
             Ok(AudioCmd::SetCached(paths)) => engine.set_cached(paths),
             Ok(AudioCmd::Loaded { path, result }) => engine.loaded(path, result),
             Ok(AudioCmd::StopAll) => {
@@ -365,5 +398,273 @@ fn run(app: AppHandle, tx: Sender<AudioCmd>, rx: Receiver<AudioCmd>) {
             Err(RecvTimeoutError::Disconnected) => break,
         }
         engine.report();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live streams (video soundtracks)
+// ---------------------------------------------------------------------------
+
+/// Interleaved f32 PCM pushed by a producer thread and played on every
+/// output. Output 0 is the primary one: the samples it has played are the
+/// stream's clock, which the video renderer syncs to.
+///
+/// Readers output silence until [`AudioStream::start`] is called, so sound
+/// and the first video frame start together.
+#[derive(Clone)]
+pub struct AudioStream {
+    shared: Arc<StreamShared>,
+}
+
+struct StreamShared {
+    channels: NonZero<u16>,
+    rate: NonZero<u32>,
+    state: Mutex<StreamState>,
+    /// Samples (not frames) the primary output has played.
+    played: AtomicU64,
+    started: AtomicBool,
+    stopped: AtomicBool,
+    /// Number of outputs the engine attached; `None` until it did.
+    outputs: Mutex<Option<usize>>,
+}
+
+#[derive(Default)]
+struct StreamState {
+    chunks: std::collections::VecDeque<Arc<[f32]>>,
+    /// Sample index of `chunks[0][0]`.
+    base: u64,
+    /// Sample index one past the last pushed sample.
+    end: u64,
+    /// Read position per output.
+    readers: Vec<u64>,
+    eof: bool,
+}
+
+/// How far a slow (monitor) output may lag before it skips ahead.
+const MAX_LAG_SECS: u64 = 3;
+
+impl AudioStream {
+    pub fn new(channels: u16, rate: u32) -> Self {
+        AudioStream {
+            shared: Arc::new(StreamShared {
+                channels: NonZero::new(channels.max(1)).unwrap(),
+                rate: NonZero::new(rate.max(1)).unwrap(),
+                state: Mutex::new(StreamState::default()),
+                played: AtomicU64::new(0),
+                started: AtomicBool::new(false),
+                stopped: AtomicBool::new(false),
+                outputs: Mutex::new(None),
+            }),
+        }
+    }
+
+    pub fn push(&self, samples: Vec<f32>) {
+        if samples.is_empty() {
+            return;
+        }
+        let mut st = self.shared.state.lock().unwrap();
+        st.end += samples.len() as u64;
+        st.chunks.push_back(samples.into());
+        // Let a lagging secondary output skip ahead instead of buffering forever.
+        let limit = st.end.saturating_sub(MAX_LAG_SECS * self.samples_per_sec());
+        for r in st.readers.iter_mut().skip(1) {
+            *r = (*r).max(limit);
+        }
+        st.trim();
+    }
+
+    pub fn finish(&self) {
+        self.shared.state.lock().unwrap().eof = true;
+    }
+
+    /// Ends playback on all outputs right away.
+    pub fn stop(&self) {
+        self.shared.stopped.store(true, Ordering::Relaxed);
+    }
+
+    /// Starts the clock: readers stop padding with silence.
+    pub fn start(&self) {
+        self.shared.started.store(true, Ordering::Relaxed);
+    }
+
+    /// Seconds played on the primary output.
+    pub fn clock(&self) -> f64 {
+        self.shared.played.load(Ordering::Relaxed) as f64 / self.samples_per_sec() as f64
+    }
+
+    /// Seconds pushed but not yet played on the primary output.
+    pub fn buffered(&self) -> f64 {
+        let end = self.shared.state.lock().unwrap().end;
+        let played = self.shared.played.load(Ordering::Relaxed);
+        end.saturating_sub(played) as f64 / self.samples_per_sec() as f64
+    }
+
+    /// Whether everything pushed was played and no more will come.
+    pub fn drained(&self) -> bool {
+        let st = self.shared.state.lock().unwrap();
+        st.eof && self.shared.played.load(Ordering::Relaxed) >= st.end
+    }
+
+    /// The number of outputs playing this stream, once the audio engine
+    /// picked it up (0 = no audio device; the caller needs another clock).
+    pub fn outputs(&self) -> Option<usize> {
+        *self.shared.outputs.lock().unwrap()
+    }
+
+    fn samples_per_sec(&self) -> u64 {
+        self.shared.rate.get() as u64 * self.shared.channels.get() as u64
+    }
+
+    fn reader(&self, index: usize) -> StreamSource {
+        let mut st = self.shared.state.lock().unwrap();
+        if st.readers.len() <= index {
+            let base = st.base;
+            st.readers.resize(index + 1, base);
+        }
+        StreamSource {
+            stream: self.clone(),
+            index,
+            chunk: None,
+            offset: 0,
+        }
+    }
+
+    fn attached(&self, outputs: usize) {
+        *self.shared.outputs.lock().unwrap() = Some(outputs);
+    }
+}
+
+impl StreamState {
+    /// Drops chunks every reader has passed (none before a reader exists:
+    /// the producer may start before the audio engine attaches).
+    fn trim(&mut self) {
+        let Some(min) = self.readers.iter().copied().min() else {
+            return;
+        };
+        while let Some(c) = self.chunks.front() {
+            if self.base + c.len() as u64 > min {
+                break;
+            }
+            self.base += c.len() as u64;
+            self.chunks.pop_front();
+        }
+    }
+}
+
+struct StreamSource {
+    stream: AudioStream,
+    index: usize,
+    chunk: Option<Arc<[f32]>>,
+    offset: usize,
+}
+
+impl StreamSource {
+    /// Takes the next chunk for this reader; `None` when there is nothing
+    /// buffered, `Some(None)` at the end of the stream.
+    fn next_chunk(&mut self) -> Option<Option<(Arc<[f32]>, usize)>> {
+        let mut st = self.stream.shared.state.lock().unwrap();
+        let pos = st.readers[self.index].max(st.base);
+        if pos >= st.end {
+            return st.eof.then_some(None);
+        }
+        let mut start = st.base;
+        for c in &st.chunks {
+            let len = c.len() as u64;
+            if pos < start + len {
+                let (c, off) = (c.clone(), (pos - start) as usize);
+                st.readers[self.index] = start + len;
+                st.trim();
+                return Some(Some((c, off)));
+            }
+            start += len;
+        }
+        None
+    }
+}
+
+impl Iterator for StreamSource {
+    type Item = rodio::Sample;
+
+    fn next(&mut self) -> Option<rodio::Sample> {
+        if self.stream.shared.stopped.load(Ordering::Relaxed) {
+            return None;
+        }
+        if !self.stream.shared.started.load(Ordering::Relaxed) {
+            return Some(0.0);
+        }
+        loop {
+            if let Some(c) = &self.chunk
+                && self.offset < c.len()
+            {
+                let s = c[self.offset];
+                self.offset += 1;
+                if self.index == 0 {
+                    self.stream.shared.played.fetch_add(1, Ordering::Relaxed);
+                }
+                return Some(s as rodio::Sample);
+            }
+            match self.next_chunk() {
+                Some(Some((c, off))) => {
+                    self.chunk = Some(c);
+                    self.offset = off;
+                }
+                Some(None) => return None,
+                // Underrun: pad with silence; the clock doesn't advance.
+                None => return Some(0.0),
+            }
+        }
+    }
+}
+
+impl Source for StreamSource {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> rodio::ChannelCount {
+        self.stream.shared.channels
+    }
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.stream.shared.rate
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AudioStream;
+
+    #[test]
+    fn stream_keeps_samples_pushed_before_attach() {
+        let s = AudioStream::new(1, 48000);
+        s.push(vec![0.5; 100]); // before the engine attached a reader
+        let mut r = s.reader(0);
+        s.attached(1);
+        s.push(vec![0.25; 50]);
+        s.finish();
+        // Silence (not counted) until started.
+        assert_eq!(r.next(), Some(0.0));
+        assert_eq!(s.clock(), 0.0);
+        s.start();
+        let got: Vec<f32> = r.by_ref().collect();
+        assert_eq!(got.len(), 150);
+        assert!(s.drained());
+    }
+
+    #[test]
+    fn lagging_monitor_skips_ahead() {
+        let s = AudioStream::new(1, 10); // 10 samples per second
+        let mut main = s.reader(0);
+        let mut monitor = s.reader(1);
+        s.start();
+        for _ in 0..10 {
+            s.push(vec![1.0; 10]);
+            main.by_ref().take(10).for_each(drop);
+        }
+        s.finish();
+        // The monitor never read; it may lag at most MAX_LAG_SECS.
+        let n = monitor.by_ref().count();
+        assert_eq!(n as u64, super::MAX_LAG_SECS * 10);
     }
 }
