@@ -28,12 +28,27 @@ pub enum DeckCmd {
         images: Vec<(u8, Option<DynamicImage>)>,
     },
     SetBrightness(u8),
+    /// Resets every deck to its power-on state (Elgato logo), then acks.
+    Shutdown(Sender<()>),
 }
+
+/// How long app exit waits for the decks to reset.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Commands from the manager to one device's worker thread.
 enum WorkerCmd {
     SetImages(Vec<(u8, Option<DynamicImage>)>),
     SetBrightness(u8),
+    Shutdown(Sender<()>),
+}
+
+/// Resets all connected decks to their power-on screen. Blocks until done
+/// (or `SHUTDOWN_TIMEOUT`); call this right before the process exits.
+pub fn shutdown(tx: &Sender<DeckCmd>) {
+    let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+    if tx.send(DeckCmd::Shutdown(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(SHUTDOWN_TIMEOUT);
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -166,6 +181,21 @@ fn run(app: AppHandle, rx: Receiver<DeckCmd>, mut brightness: u8) {
                         let _ = w.send(WorkerCmd::SetImages(images));
                     }
                 }
+                Ok(DeckCmd::Shutdown(ack)) => {
+                    let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+                    let acks: Vec<_> = workers
+                        .values()
+                        .filter_map(|w| {
+                            let (tx, rx) = crossbeam_channel::bounded(1);
+                            w.send(WorkerCmd::Shutdown(tx)).ok().map(|_| rx)
+                        })
+                        .collect();
+                    for rx in acks {
+                        let _ = rx.recv_deadline(deadline);
+                    }
+                    let _ = ack.send(());
+                    return;
+                }
                 // App is shutting down; dropping the senders stops the workers.
                 Err(_) => return,
             },
@@ -221,6 +251,12 @@ fn worker(
                     if let Err(e) = deck.flush() {
                         break 'device Err(e.to_string());
                     }
+                }
+                Ok(WorkerCmd::Shutdown(ack)) => {
+                    let _ = deck.reset();
+                    log::info!("stream deck {serial} reset");
+                    let _ = ack.send(());
+                    return;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => break 'device Ok(()),

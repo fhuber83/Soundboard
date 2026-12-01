@@ -579,6 +579,13 @@ fn main() {
             video_finished,
             pick_files,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Soundboard");
+        .build(tauri::generate_context!())
+        .expect("error while building Soundboard")
+        .run(|app, event| {
+            // Put the Stream Decks back to their power-on screen (Elgato logo)
+            // instead of leaving our key images on them.
+            if let tauri::RunEvent::Exit = event {
+                deck::shutdown(&app.state::<AppState>().deck_tx);
+            }
+        });
 }
