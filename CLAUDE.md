@@ -44,4 +44,5 @@ Logging uses `env_logger` (default level `info`; override with `RUST_LOG`). UI c
 - Only the `main` window is a Tauri window; its permissions are in `src-tauri/capabilities/default.json`.
 - The code is platform-specific in places: `cfg(target_os = "linux")` covers ashpd, tokio and cpal-pulseaudio, and `cfg(windows)` covers hidapi `windows-native`. Make sure changes still compile on both platforms.
 - Rust edition 2024.
+- `.cargo/config.toml` (repo root, so it also applies with `--manifest-path`) raises the Windows main-thread stack to 8 MiB: FFmpeg's bindgen build script overflows the default 1 MiB.
 - In-window drag and drop (library reordering, assigning tiles to Stream Deck keys in the split view) uses pointer events, not HTML5 DnD. With Tauri's OS file drop turned on, WebView2 on Windows never fires HTML5 drag events. OS file drops arrive through `onDragDropEvent` with physical-pixel positions.

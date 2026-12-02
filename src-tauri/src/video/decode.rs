@@ -36,6 +36,74 @@ pub struct VideoFrame {
     /// Presentation time in seconds since the start of playback.
     pub pts: f64,
     pub frame: frame::Video,
+    /// How to turn the decoded picture upright (phone videos).
+    pub orientation: Orientation,
+}
+
+/// Maps display coordinates to picture coordinates: `(u, v)` on screen
+/// shows the picture at `swap ? (v, u) : (u, v)`, then mirrored per axis.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Orientation {
+    pub swap: bool,
+    pub flip_x: bool,
+    pub flip_y: bool,
+}
+
+impl Orientation {
+    /// Derived like the `ffmpeg` tool's autorotate does it, from a display
+    /// matrix (row-major 3x3, 16.16 fixed point).
+    pub fn from_display_matrix(m: &[i32; 9]) -> Orientation {
+        // SAFETY: reads 9 values from a valid matrix.
+        let ccw = unsafe { ffi::av_display_rotation_get(m.as_ptr()) };
+        let theta = if ccw.is_nan() {
+            0.0
+        } else {
+            (-ccw).rem_euclid(360.0)
+        };
+        let near = |deg: f64| (theta - deg).abs() < 1.0 || (theta - deg - 360.0).abs() < 1.0;
+        let o = |swap, flip_x, flip_y| Orientation {
+            swap,
+            flip_x,
+            flip_y,
+        };
+        if near(90.0) {
+            // "cclock_flip" (a plain transpose) when mirrored, else "clock".
+            if m[3] > 0 {
+                o(true, false, false)
+            } else {
+                o(true, false, true)
+            }
+        } else if near(180.0) {
+            o(false, m[0] < 0, m[4] < 0)
+        } else if near(270.0) {
+            // "cclock", or "clock_flip" when mirrored.
+            if m[3] < 0 {
+                o(true, true, true)
+            } else {
+                o(true, true, false)
+            }
+        } else {
+            Orientation::default()
+        }
+    }
+
+    /// The display matrix stored with a stream, if any.
+    fn of_stream(stream: &ffmpeg::format::stream::Stream) -> Orientation {
+        // SAFETY: reading the stream's own side data; the matrix is 9 i32s.
+        unsafe {
+            let par = (*stream.as_ptr()).codecpar;
+            let sd = ffi::av_packet_side_data_get(
+                (*par).coded_side_data,
+                (*par).nb_coded_side_data,
+                ffi::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX,
+            );
+            if sd.is_null() || (*sd).size < 36 {
+                return Orientation::default();
+            }
+            let m = &*((*sd).data as *const [i32; 9]);
+            Orientation::from_display_matrix(m)
+        }
+    }
 }
 
 impl VideoFrame {
@@ -246,6 +314,7 @@ pub struct Prepared {
     frame_dur: f64,
     /// Video start time in stream seconds; pts are reported relative to it.
     origin: f64,
+    orientation: Orientation,
     vdec: decoder::Video,
     audio: Option<AudioDec>,
     scaler: Option<(scaling::Context, (Pixel, u32, u32))>,
@@ -281,6 +350,7 @@ impl Prepared {
         } else {
             1.0 / 30.0
         };
+        let orientation = Orientation::of_stream(&vstream);
         let origin = match vstream.start_time() {
             ffi::AV_NOPTS_VALUE => 0.0,
             t => t as f64 * video_tb,
@@ -329,6 +399,7 @@ impl Prepared {
             video_tb,
             frame_dur,
             origin,
+            orientation,
             vdec,
             audio,
             scaler: None,
@@ -435,6 +506,7 @@ impl Prepared {
             self.frames.push_back(VideoFrame {
                 pts: self.loop_base + rel,
                 frame: sw,
+                orientation: self.orientation,
             });
         }
     }
@@ -668,5 +740,51 @@ pub fn run(mut p: Prepared, queue: Arc<FrameQueue>, audio: Option<AudioStream>, 
             queue.state.lock().unwrap().eof = true;
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Orientation, ffi};
+
+    fn matrix(ccw: f64, hflip: bool) -> [i32; 9] {
+        let mut m = [0i32; 9];
+        // SAFETY: writes 9 values into a local matrix.
+        unsafe {
+            // `set` takes a clockwise angle, `get` returns a counter-clockwise one.
+            ffi::av_display_rotation_set(m.as_mut_ptr(), -ccw);
+            ffi::av_display_matrix_flip(m.as_mut_ptr(), hflip as i32, 0);
+        }
+        m
+    }
+
+    fn o(swap: bool, flip_x: bool, flip_y: bool) -> Orientation {
+        Orientation {
+            swap,
+            flip_x,
+            flip_y,
+        }
+    }
+
+    #[test]
+    fn rotations() {
+        // Phones store portrait video as "rotate 90° clockwise to display",
+        // i.e. a counter-clockwise matrix angle of -90.
+        assert_eq!(
+            Orientation::from_display_matrix(&matrix(0.0, false)),
+            o(false, false, false)
+        );
+        assert_eq!(
+            Orientation::from_display_matrix(&matrix(-90.0, false)),
+            o(true, false, true)
+        );
+        assert_eq!(
+            Orientation::from_display_matrix(&matrix(90.0, false)),
+            o(true, true, false)
+        );
+        assert_eq!(
+            Orientation::from_display_matrix(&matrix(180.0, false)),
+            o(false, true, true)
+        );
     }
 }

@@ -588,7 +588,7 @@ struct Gpu {
 }
 
 const SHADER: &str = r#"
-struct Params { m: mat4x4<f32>, nv12: u32 }
+struct Params { m: mat4x4<f32>, nv12: u32, swap: u32, flip_x: u32, flip_y: u32 }
 @group(0) @binding(0) var y_tex: texture_2d<f32>;
 @group(0) @binding(1) var u_tex: texture_2d<f32>;
 @group(0) @binding(2) var v_tex: texture_2d<f32>;
@@ -606,9 +606,14 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
 }
 
 @fragment fn fs(in: VsOut) -> @location(0) vec4<f32> {
-    let y = textureSample(y_tex, samp, in.uv).r;
-    let u = textureSample(u_tex, samp, in.uv);
-    let v = textureSample(v_tex, samp, in.uv).r;
+    // Turn the picture upright (rotated phone videos).
+    var tc = in.uv;
+    if params.swap != 0u { tc = tc.yx; }
+    if params.flip_x != 0u { tc.x = 1.0 - tc.x; }
+    if params.flip_y != 0u { tc.y = 1.0 - tc.y; }
+    let y = textureSample(y_tex, samp, tc).r;
+    let u = textureSample(u_tex, samp, tc);
+    let v = textureSample(v_tex, samp, tc).r;
     var c = vec2<f32>(u.r, v);
     if params.nv12 != 0u { c = u.rg; }
     let rgb = (params.m * vec4<f32>(y, c.x, c.y, 1.0)).rgb;
@@ -856,7 +861,12 @@ impl VideoWindow {
         } else {
             1.0
         };
-        tex.display = (w as f64 * sar, h as f64);
+        let (dw, dh) = (w as f64 * sar, h as f64);
+        tex.display = if f.orientation.swap {
+            (dh, dw)
+        } else {
+            (dw, dh)
+        };
     }
 
     fn render(&mut self, gpu: &Gpu) {
@@ -993,8 +1003,8 @@ impl FrameTextures {
 
 const PARAMS_SIZE: usize = 80;
 
-/// Uniforms: the YUV→RGB matrix (column-major, offsets in the 4th column)
-/// and the NV12 flag.
+/// Uniforms: the YUV→RGB matrix (column-major, offsets in the 4th column),
+/// the NV12 flag and the orientation flags.
 fn params_bytes(f: &VideoFrame, nv12: bool) -> [u8; PARAMS_SIZE] {
     let m = yuv_to_rgb(f.bt709(), f.full_range());
     let mut out = [0u8; PARAMS_SIZE];
@@ -1005,7 +1015,11 @@ fn params_bytes(f: &VideoFrame, nv12: bool) -> [u8; PARAMS_SIZE] {
             out[i..i + 4].copy_from_slice(&v.to_le_bytes());
         }
     }
-    out[64..68].copy_from_slice(&u32::from(nv12).to_le_bytes());
+    let o = f.orientation;
+    for (i, flag) in [nv12, o.swap, o.flip_x, o.flip_y].into_iter().enumerate() {
+        let at = 64 + i * 4;
+        out[at..at + 4].copy_from_slice(&u32::from(flag).to_le_bytes());
+    }
     out
 }
 

@@ -1,0 +1,5 @@
+# Windows gives the main thread only 1 MiB of stack. FFmpeg's bindgen build
+# script overflows that (CI builds natively, so build scripts are Windows
+# binaries too); 8 MiB matches Linux.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:8388608"]
