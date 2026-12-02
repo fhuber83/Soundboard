@@ -1,6 +1,8 @@
 //! System-wide hotkeys.
 //!
-//! * Windows / macOS / Linux X11: `tauri-plugin-global-shortcut` (key grabs).
+//! * Windows / macOS / Linux X11: `global-hotkey` (key grabs). Its manager
+//!   lives on the main thread ([`GlobalHotkeys`]); Windows delivers the key
+//!   presses to the thread that registered them.
 //! * Linux Wayland: the XDG `GlobalShortcuts` portal (KDE Plasma, GNOME 48+,
 //!   Hyprland via xdg-desktop-portal-hyprland, ...). Compositors don't allow
 //!   key grabs on Wayland, so the portal is the only sanctioned way. The
@@ -13,8 +15,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use global_hotkey::hotkey::HotKey;
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use serde::Serialize;
-use tauri::{AppHandle, Manager};
 
 use crate::core::{Core, Event, Events};
 
@@ -38,8 +41,8 @@ pub struct HotkeyStatus {
 #[derive(Default)]
 pub struct Hotkeys {
     status: Mutex<HotkeyStatus>,
-    /// Plugin backend: shortcut id -> actions.
-    plugin_map: Mutex<HashMap<u32, Vec<Action>>>,
+    /// `global-hotkey` backend: hotkey id -> actions.
+    global_map: Mutex<HashMap<u32, Vec<Action>>>,
     #[cfg(target_os = "linux")]
     portal: Mutex<Option<portal::Running>>,
 }
@@ -62,48 +65,32 @@ pub fn use_portal() -> bool {
     cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
-/// The Tauri app, for the global-shortcut plugin (until it is replaced).
-static TAURI_APP: OnceLock<AppHandle> = OnceLock::new();
+/// Accelerator, action, description (shown by the desktop portal).
+pub type Binding = (String, Action, String);
 
-/// Call during app setup, before the first `apply`.
-pub fn set_tauri_app(app: AppHandle) {
-    let _ = TAURI_APP.set(app);
-}
+/// Hands bindings to the main thread, which owns [`GlobalHotkeys`].
+static REGISTRAR: OnceLock<Box<dyn Fn(Vec<Binding>) + Send + Sync>> = OnceLock::new();
 
-/// The plugin must be registered during app setup even when unused.
-pub fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
-    use tauri_plugin_global_shortcut::{Builder, ShortcutState};
-    Builder::new()
-        .with_handler(|app, shortcut, event| {
-            if event.state() != ShortcutState::Pressed {
-                return;
-            }
-            let core = app.state::<Arc<Core>>();
-            let actions = core
-                .hotkeys
-                .plugin_map
-                .lock()
-                .unwrap()
-                .get(&shortcut.id())
-                .cloned()
-                .unwrap_or_default();
-            for action in actions {
-                core.dispatch(&action);
-            }
-        })
-        .build()
+/// Call at startup, before the first `apply`.
+pub fn set_registrar(f: impl Fn(Vec<Binding>) + Send + Sync + 'static) {
+    let _ = REGISTRAR.set(Box::new(f));
 }
 
 /// (Re-)register all hotkeys. Called on startup and whenever the config changes.
-pub fn apply(core: &Arc<Core>, bindings: Vec<(String, Action, String)>) {
+#[cfg_attr(not(target_os = "linux"), expect(unused_variables, reason = "portal only"))]
+pub fn apply(core: &Arc<Core>, bindings: Vec<Binding>) {
     if use_portal() {
         #[cfg(target_os = "linux")]
         portal::apply(core, bindings);
     } else {
-        apply_plugin(core, bindings);
+        match REGISTRAR.get() {
+            Some(register) => register(bindings),
+            None => log::error!("hotkeys: no registrar set"),
+        }
     }
 }
 
+#[expect(dead_code, reason = "used by the settings/editor UI (egui phase 3)")]
 /// Asks the desktop to show its shortcut configuration UI (portal v2+).
 pub fn configure(core: &Core) -> Result<(), String> {
     #[cfg(target_os = "linux")]
@@ -118,44 +105,89 @@ pub fn configure(core: &Core) -> Result<(), String> {
     Err("Only available on Wayland".into())
 }
 
-fn apply_plugin(core: &Core, bindings: Vec<(String, Action, String)>) {
-    use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
-    let Some(app) = TAURI_APP.get() else {
-        log::error!("hotkeys: set_tauri_app was not called");
-        return;
-    };
-    let gs = app.global_shortcut();
-    let _ = gs.unregister_all();
+/// The `global-hotkey` backend. Create and use it on the main thread.
+pub struct GlobalHotkeys {
+    manager: GlobalHotKeyManager,
+    registered: Vec<HotKey>,
+}
 
-    let mut map: HashMap<u32, Vec<Action>> = HashMap::new();
-    let mut shortcuts: HashMap<u32, Shortcut> = HashMap::new();
-    let mut messages = Vec::new();
-    for (accel, action, _) in bindings {
-        match accel.parse::<Shortcut>() {
-            Ok(sc) => {
-                map.entry(sc.id()).or_default().push(action);
-                shortcuts.insert(sc.id(), sc);
+impl GlobalHotkeys {
+    pub fn new(core: &Arc<Core>) -> Option<GlobalHotkeys> {
+        let manager = match GlobalHotKeyManager::new() {
+            Ok(m) => m,
+            Err(e) => {
+                core.hotkeys.set_status(
+                    &core.events,
+                    HotkeyStatus {
+                        backend: "none".into(),
+                        active: false,
+                        messages: vec![format!(
+                            "System-wide hotkeys unavailable ({e}). Hotkeys only work while the window is focused."
+                        )],
+                    },
+                );
+                return None;
             }
-            Err(e) => messages.push(format!("Invalid hotkey \"{accel}\": {e}")),
-        }
+        };
+        let handler_core = core.clone();
+        GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
+            if e.state() != HotKeyState::Pressed {
+                return;
+            }
+            let actions = handler_core
+                .hotkeys
+                .global_map
+                .lock()
+                .unwrap()
+                .get(&e.id())
+                .cloned()
+                .unwrap_or_default();
+            for action in actions {
+                handler_core.dispatch(&action);
+            }
+        }));
+        Some(GlobalHotkeys {
+            manager,
+            registered: Vec::new(),
+        })
     }
-    for sc in shortcuts.values() {
-        if let Err(e) = gs.register(*sc) {
-            messages.push(format!(
-                "Could not register {}: {e} (in use by another app?)",
-                sc.into_string()
-            ));
+
+    /// Replaces all registered hotkeys with `bindings`.
+    pub fn apply(&mut self, core: &Core, bindings: Vec<Binding>) {
+        let _ = self.manager.unregister_all(&self.registered);
+        self.registered.clear();
+
+        let mut map: HashMap<u32, Vec<Action>> = HashMap::new();
+        let mut hotkeys: HashMap<u32, HotKey> = HashMap::new();
+        let mut messages = Vec::new();
+        for (accel, action, _) in bindings {
+            match accel.parse::<HotKey>() {
+                Ok(hk) => {
+                    map.entry(hk.id()).or_default().push(action);
+                    hotkeys.insert(hk.id(), hk);
+                }
+                Err(e) => messages.push(format!("Invalid hotkey \"{accel}\": {e}")),
+            }
         }
+        for hk in hotkeys.into_values() {
+            match self.manager.register(hk) {
+                Ok(()) => self.registered.push(hk),
+                Err(e) => messages.push(format!(
+                    "Could not register {}: {e} (in use by another app?)",
+                    hk.into_string()
+                )),
+            }
+        }
+        *core.hotkeys.global_map.lock().unwrap() = map;
+        core.hotkeys.set_status(
+            &core.events,
+            HotkeyStatus {
+                backend: "global".into(),
+                active: true,
+                messages,
+            },
+        );
     }
-    *core.hotkeys.plugin_map.lock().unwrap() = map;
-    core.hotkeys.set_status(
-        &core.events,
-        HotkeyStatus {
-            backend: "global".into(),
-            active: true,
-            messages,
-        },
-    );
 }
 
 /// Converts `Ctrl+Shift+KeyA` into the XDG "shortcuts" spec format used by
@@ -230,6 +262,7 @@ mod portal {
 
     pub struct Running {
         stop: oneshot::Sender<()>,
+        #[expect(dead_code, reason = "used by the settings/editor UI (egui phase 3)")]
         pub configure: tokio::sync::mpsc::Sender<()>,
     }
 

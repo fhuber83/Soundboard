@@ -4,7 +4,15 @@ A cross-platform (Linux + Windows) soundboard: play sounds and videos with
 **global hotkeys**, mouse clicks or an **Elgato Stream Deck**. It uses only
 open-source libraries and needs neither the Elgato software nor an account.
 
-Built with [Tauri 2](https://tauri.app) (Rust backend, plain HTML/JS UI).
+A single native Rust binary: the UI is [egui](https://github.com/emilk/egui)
+on winit + wgpu, video is decoded with FFmpeg. No WebView, no Electron.
+
+> **Work in progress:** the UI is being moved from a web view (Tauri) to
+> egui. The current build has the button grid, Stop all, master volume,
+> adding files (drop onto the window or *+ Add*), status and error
+> messages. The button editor, settings and the Stream Deck view are being
+> rebuilt; until then, edit `config.json` (see [Configuration](#configuration))
+> or use a config made with an older version. Installers aren't built yet.
 
 ## Features
 
@@ -42,25 +50,31 @@ Built with [Tauri 2](https://tauri.app) (Rust backend, plain HTML/JS UI).
 
 ## Building
 
-Prerequisites: Rust (stable) and the Tauri CLI (`cargo install tauri-cli --version "^2" --locked`).
-
-Building also needs clang (for the FFmpeg bindings) and the FFmpeg libraries.
+Prerequisites: Rust (stable), clang (for the FFmpeg bindings) and the FFmpeg
+libraries.
 
 **Linux** packages:
 
 | Distro | Packages |
 |---|---|
-| Arch / CachyOS | `webkit2gtk-4.1 ffmpeg clang` |
-| Debian / Ubuntu | `libwebkit2gtk-4.1-dev libudev-dev libasound2-dev librsvg2-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev clang pkg-config` |
-| Fedora | `webkit2gtk4.1-devel systemd-devel alsa-lib-devel ffmpeg-free-devel clang` |
+| Arch / CachyOS | `ffmpeg clang` |
+| Debian / Ubuntu | `libudev-dev libasound2-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev clang pkg-config` |
+| Fedora | `systemd-devel alsa-lib-devel ffmpeg-free-devel clang` |
 
-Release builds for Linux link a trimmed FFmpeg statically, so the packages
-run on any recent distro. Build it once (needs `nasm`, `libva-dev`/`libva`,
-zlib headers and git) and enable the feature:
+```sh
+cd src-tauri
+cargo run                 # debug build
+cargo build --release     # -> target/release/soundboard
+```
+
+Release builds for Linux link a trimmed FFmpeg statically, so the binary
+runs on any recent distro. Build it once (needs `nasm`, `meson`, `ninja`,
+`libva-dev`/`libva`, zlib headers and git) and enable the feature:
 
 ```sh
 scripts/build-ffmpeg.sh        # into src-tauri/ffmpeg-static/
-PKG_CONFIG_PATH=$PWD/src-tauri/ffmpeg-static/lib/pkgconfig cargo tauri build --features static-ffmpeg
+PKG_CONFIG_PATH=$PWD/src-tauri/ffmpeg-static/lib/pkgconfig \
+  cargo build --release --manifest-path src-tauri/Cargo.toml --features static-ffmpeg
 ```
 
 For hardware video decoding you need the usual driver bits: VA-API drivers
@@ -68,19 +82,10 @@ For hardware video decoding you need the usual driver bits: VA-API drivers
 Set `SOUNDBOARD_HWDEC=cuda|vaapi|vulkan|d3d11va|dxva2|none` to pick a
 decoder or turn hardware decoding off; the log shows which one is used.
 
-**Windows** needs the MSVC build tools, WebView2 (preinstalled on Windows
-10/11) and a shared FFmpeg build: extract e.g. `win64-lgpl-shared` from
-BtbN/FFmpeg-Builds to `src-tauri/ffmpeg/` and set `FFMPEG_DIR` to that
-folder. The installers bundle its DLLs next to `soundboard.exe`; for
-`cargo run`, put `src-tauri/ffmpeg/bin` on `PATH`.
-
-```sh
-cargo tauri dev      # run with auto-rebuild on changes
-cargo tauri build    # release build + installers in src-tauri/target/release/bundle/
-
-# Without the Tauri CLI (no file watching, no installers):
-cd src-tauri && cargo run
-```
+**Windows** needs the MSVC build tools and a shared FFmpeg build: extract
+e.g. `win64-lgpl-shared` from BtbN/FFmpeg-Builds to `src-tauri/ffmpeg/` and
+set `FFMPEG_DIR` to that folder. `soundboard.exe` needs the DLLs from its
+`bin/` next to it (or put `src-tauri/ffmpeg/bin` on `PATH` for `cargo run`).
 
 ### Cross-compiling for Windows from Linux
 
@@ -89,18 +94,14 @@ Needs LLVM (`clang`, `lld`, `llvm-rc`) and `cargo install cargo-xwin --locked`.
 accept Microsoft's license for them.
 
 ```sh
-# Portable single .exe (needs only the WebView2 runtime, built into Windows 10/11):
-cargo tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --no-bundle
-# -> src-tauri/target/x86_64-pc-windows-msvc/release/soundboard.exe
-
-# NSIS installer (additionally needs `makensis`, e.g. the `nsis` package):
-cargo tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis
+cd src-tauri
+FFMPEG_DIR=$PWD/ffmpeg cargo xwin build --release --target x86_64-pc-windows-msvc
+# -> target/x86_64-pc-windows-msvc/release/soundboard.exe (+ the FFmpeg DLLs)
 ```
 
-MSI installers can only be built on Windows.
-
-The GitHub Actions workflow in `.github/workflows/build.yml` builds the
-Linux (deb, rpm, AppImage) and Windows (NSIS, MSI) packages.
+Installers (deb, rpm, AppImage, NSIS) will be built with cargo-packager;
+the GitHub Actions workflow in `.github/workflows/build.yml` is being moved
+over and doesn't work at the moment.
 
 ## Stream Deck setup
 
@@ -114,7 +115,8 @@ Linux (deb, rpm, AppImage) and Windows (NSIS, MSI) packages.
 - **Windows**: quit the official Elgato Stream Deck app first. It holds the
   device exclusively.
 
-While a deck is connected, the main window is split: the library of sounds
+*Being rebuilt in the egui UI* — the old web UI worked like this, and the
+new one will again: while a deck is connected, the main window is split: the library of sounds
 on the left, a live picture of each connected deck on the right. Drag a
 sound onto a key to assign it. Drag a key onto another key to move it (on
 the same deck, the two swap), and hold Ctrl to copy it to another deck
@@ -165,26 +167,31 @@ e.g. `Ctrl+Alt+Digit1`, `Shift+F13`, `Numpad7`.
 ## Architecture
 
 ```
-ui/                    plain HTML/CSS/JS (no bundler), uses window.__TAURI__
-  index.html, app.js   main window: grid, editor, settings, Stream Deck key rendering
-src-tauri/src/
-  main.rs              app state, commands, triggering, CLI
+src-tauri/src/           (the directory name is historical)
+  main.rs              startup: single-instance check, wiring, run the loop
+  app.rs               the winit event loop (main thread): main window, video window, hotkeys
+  core.rs              config, triggering, CLI; reports to the UI through events
+  gpu.rs               wgpu device shared by all windows
+  gui/                 egui UI: window.rs (egui-winit + egui-wgpu), ui.rs, model.rs
+  ipc.rs               single instance over a local socket / named pipe
   config.rs            config model + atomic JSON persistence
   audio.rs             rodio/cpal engine thread (main + monitor output)
-  hotkeys.rs           global-shortcut plugin / XDG portal backends
+  hotkeys.rs           global-hotkey / XDG portal backends
   deck.rs              Stream Deck threads (hot-plug manager + one per deck)
-  video/mod.rs         video player thread: winit window + wgpu renderer
+  deck_render.rs       draws the Stream Deck key images
+  video/mod.rs         video player: winit window + wgpu renderer
   video/decode.rs      FFmpeg demuxing/decoding (hardware accelerated)
 ```
 
-The video player runs its own winit event loop on a separate thread. Frames
-are decoded on the GPU, copied to system memory as NV12 and converted to RGB
-in a shader. The soundtrack is fed into the audio engine as a live stream;
-its playback position is the clock that frames are timed against.
+One winit event loop on the main thread hosts the main window and the video
+window; audio, Stream Deck, preloading and IPC run on their own threads and
+post events to it. Video frames are decoded on the GPU, copied to system
+memory as NV12 and converted to RGB in a shader. The soundtrack is fed into
+the audio engine as a live stream; its playback position is the clock that
+frames are timed against.
 
-Key images for the Stream Deck are drawn in the UI on a `<canvas>`, so they
-use the same fonts as the app. The backend scales them to the device's
-native format.
+Stream Deck key images (color, icon, label, playing frame) are drawn in Rust
+with egui's bundled fonts and sent to the device only when a key changes.
 
 ## Known limitations
 

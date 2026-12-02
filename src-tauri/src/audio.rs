@@ -54,12 +54,14 @@ pub enum AudioCmd {
     },
 }
 
+#[expect(dead_code, reason = "used by the settings/editor UI (egui phase 3)")]
 #[derive(Serialize, Clone)]
 pub struct AudioDevice {
     pub id: String,
     pub name: String,
 }
 
+#[expect(dead_code, reason = "used by the settings/editor UI (egui phase 3)")]
 /// Lists output devices of the default host (PulseAudio/PipeWire on Linux
 /// when available, otherwise ALSA; WASAPI on Windows).
 pub fn list_devices() -> Vec<AudioDevice> {

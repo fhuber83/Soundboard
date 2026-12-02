@@ -1,6 +1,6 @@
 //! Native video player: FFmpeg decoding (see [`decode`]) and a winit window
-//! drawn with wgpu. It runs its own event loop on a dedicated thread, so it
-//! does not depend on Tauri's windowing.
+//! drawn with wgpu. [`Player`] lives in the app's event loop on the main
+//! thread; other threads control it through a [`VideoPlayer`] handle.
 //!
 //! The soundtrack is played by the audio engine ([`AudioCmd::PlayStream`]),
 //! on the same output and monitor devices as sound buttons. Its playback
@@ -19,10 +19,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
-use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId, WindowLevel};
 
@@ -53,57 +52,30 @@ pub enum VideoCmd {
     SetPreloads(Vec<PathBuf>),
 }
 
-enum UserEvent {
+/// Events for the [`Player`], delivered on the main thread.
+pub enum VideoEvent {
     Cmd(VideoCmd),
     Prepared(PathBuf, Result<Box<Prepared>, String>),
 }
 
-/// Handle to the video thread.
+/// Delivers a [`VideoEvent`] to the main thread (wakes the event loop).
+pub type VideoSender = Arc<dyn Fn(VideoEvent) + Send + Sync>;
+
+/// Handle to the player, usable from any thread.
 #[derive(Clone)]
 pub struct VideoPlayer {
-    proxy: EventLoopProxy<UserEvent>,
+    send: VideoSender,
 }
 
 impl VideoPlayer {
-    pub fn spawn(events: Events, audio: Sender<AudioCmd>) -> anyhow::Result<VideoPlayer> {
+    pub fn new(send: VideoSender) -> VideoPlayer {
         decode::init();
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        std::thread::Builder::new()
-            .name("video".into())
-            .spawn(move || {
-                let event_loop = match build_event_loop() {
-                    Ok(el) => el,
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
-                        return;
-                    }
-                };
-                let proxy = event_loop.create_proxy();
-                let _ = tx.send(Ok(proxy.clone()));
-                let mut player = Player::new(events, audio, proxy);
-                if let Err(e) = event_loop.run_app(&mut player) {
-                    log::error!("video event loop: {e}");
-                }
-            })?;
-        let proxy = rx.recv()??;
-        Ok(VideoPlayer { proxy })
+        VideoPlayer { send }
     }
 
     pub fn send(&self, cmd: VideoCmd) {
-        let _ = self.proxy.send_event(UserEvent::Cmd(cmd));
+        (self.send)(VideoEvent::Cmd(cmd));
     }
-}
-
-fn build_event_loop() -> anyhow::Result<EventLoop<UserEvent>> {
-    let mut builder = EventLoop::<UserEvent>::with_user_event();
-    // Tauri owns the main thread; winit may run elsewhere on Linux/Windows.
-    #[cfg(target_os = "linux")]
-    winit::platform::wayland::EventLoopBuilderExtWayland::with_any_thread(&mut builder, true);
-    #[cfg(target_os = "linux")]
-    winit::platform::x11::EventLoopBuilderExtX11::with_any_thread(&mut builder, true);
-    #[cfg(windows)]
-    winit::platform::windows::EventLoopBuilderExtWindows::with_any_thread(&mut builder, true);
-    Ok(builder.build()?)
 }
 
 /// What the decoder thread hands back once the file is open.
@@ -189,10 +161,11 @@ const AUDIO_ATTACH_TIMEOUT: Duration = Duration::from_millis(300);
 const MAX_PRELOADS: usize = 8;
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
-struct Player {
+pub struct Player {
     events: Events,
     audio: Sender<AudioCmd>,
-    proxy: EventLoopProxy<UserEvent>,
+    send: VideoSender,
+    shared_gpu: Option<Arc<crate::gpu::Gpu>>,
     gpu: Option<Gpu>,
     win: Option<VideoWindow>,
     playing: Option<Playing>,
@@ -204,11 +177,12 @@ struct Player {
 }
 
 impl Player {
-    fn new(events: Events, audio: Sender<AudioCmd>, proxy: EventLoopProxy<UserEvent>) -> Self {
+    pub fn new(events: Events, audio: Sender<AudioCmd>, send: VideoSender) -> Self {
         Player {
             events,
             audio,
-            proxy,
+            send,
+            shared_gpu: None,
             gpu: None,
             win: None,
             playing: None,
@@ -362,7 +336,11 @@ impl Player {
         }
         let window = Arc::new(el.create_window(attrs)?);
         if self.gpu.is_none() {
-            self.gpu = Some(Gpu::new(el, window.clone())?);
+            let shared = self
+                .shared_gpu
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("no GPU device"))?;
+            self.gpu = Some(Gpu::new(shared));
         }
         let gpu = self.gpu.as_ref().unwrap();
         let win = VideoWindow::new(gpu, window)?;
@@ -463,7 +441,7 @@ impl Player {
         }
         if self.preload_tx.is_none() {
             let (tx, rx) = crossbeam_channel::unbounded::<PathBuf>();
-            let proxy = self.proxy.clone();
+            let send = self.send.clone();
             let spawned = std::thread::Builder::new()
                 .name("video-preload".into())
                 .spawn(move || {
@@ -471,9 +449,7 @@ impl Player {
                         let result = Prepared::open(&path)
                             .map(Box::new)
                             .map_err(|e| format!("{e:#}"));
-                        if proxy.send_event(UserEvent::Prepared(path, result)).is_err() {
-                            break;
-                        }
+                        send(VideoEvent::Prepared(path, result));
                     }
                 });
             match spawned {
@@ -507,19 +483,28 @@ impl Player {
     }
 }
 
-impl ApplicationHandler<UserEvent> for Player {
-    fn resumed(&mut self, _el: &ActiveEventLoop) {}
+/// Called by the app's event loop.
+impl Player {
+    /// The device to draw with (shared with the main window).
+    pub fn set_gpu(&mut self, gpu: Arc<crate::gpu::Gpu>) {
+        self.shared_gpu = Some(gpu);
+    }
 
-    fn user_event(&mut self, el: &ActiveEventLoop, event: UserEvent) {
+    pub fn event(&mut self, el: &ActiveEventLoop, event: VideoEvent) {
         match event {
-            UserEvent::Cmd(VideoCmd::Play(req)) => self.play(el, req),
-            UserEvent::Cmd(VideoCmd::Stop { close }) => self.stop(close),
-            UserEvent::Cmd(VideoCmd::SetPreloads(paths)) => self.set_preloads(paths),
-            UserEvent::Prepared(path, result) => self.prepared(path, result),
+            VideoEvent::Cmd(VideoCmd::Play(req)) => self.play(el, req),
+            VideoEvent::Cmd(VideoCmd::Stop { close }) => self.stop(close),
+            VideoEvent::Cmd(VideoCmd::SetPreloads(paths)) => self.set_preloads(paths),
+            VideoEvent::Prepared(path, result) => self.prepared(path, result),
         }
     }
 
-    fn window_event(&mut self, _el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+    /// Whether `id` is the video window.
+    pub fn owns(&self, id: WindowId) -> bool {
+        self.win.as_ref().is_some_and(|w| w.window.id() == id)
+    }
+
+    pub fn window_event(&mut self, id: WindowId, event: WindowEvent) {
         let Some(w) = &mut self.win else { return };
         if w.window.id() != id {
             return;
@@ -561,20 +546,20 @@ impl ApplicationHandler<UserEvent> for Player {
         }
     }
 
-    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+    /// Advances playback; returns when the loop should wake up next for
+    /// the player (`Wait` = only on events).
+    pub fn about_to_wait(&mut self) -> ControlFlow {
         self.tick();
         let started = self.playing.as_ref().is_some_and(|p| p.clock.is_some());
         if started && let Some(w) = &self.win {
-            // Presenting with vsync paces this loop.
+            // Presenting with vsync paces the video.
             w.window.request_redraw();
-            el.set_control_flow(ControlFlow::Wait);
+            ControlFlow::Wait
         } else if self.playing.is_some() {
             // Waiting for the first frame.
-            el.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + Duration::from_millis(4),
-            ));
+            ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(4))
         } else {
-            el.set_control_flow(ControlFlow::Wait);
+            ControlFlow::Wait
         }
     }
 }
@@ -583,17 +568,21 @@ impl ApplicationHandler<UserEvent> for Player {
 // Rendering
 // ---------------------------------------------------------------------------
 
+/// The YUV pipeline, on the shared device (which it derefs to).
 struct Gpu {
-    instance: wgpu::Instance,
-    adapter: wgpu::Adapter,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    shared: Arc<crate::gpu::Gpu>,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    format: wgpu::TextureFormat,
     /// Stand-in for the V plane with NV12 frames.
     dummy: wgpu::TextureView,
+}
+
+impl std::ops::Deref for Gpu {
+    type Target = crate::gpu::Gpu;
+    fn deref(&self) -> &crate::gpu::Gpu {
+        &self.shared
+    }
 }
 
 const SHADER: &str = r#"
@@ -631,39 +620,9 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
 "#;
 
 impl Gpu {
-    fn new(el: &ActiveEventLoop, window: Arc<Window>) -> anyhow::Result<Gpu> {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
-                Box::new(el.owned_display_handle()),
-            ));
-        let surface = instance.create_surface(window)?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))?;
-        let info = adapter.get_info();
-        log::info!("video renderer: {} ({:?})", info.name, info.backend);
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("video"),
-                required_limits:
-                    wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
-                ..Default::default()
-            }))?;
-        // wgpu panics on uncaught errors by default, which would take down
-        // the video thread and with it all video playback.
-        device.on_uncaptured_error(Arc::new(|e| log::error!("video renderer: {e}")));
-
-        // The shader outputs gamma-encoded values: use a non-sRGB target.
-        let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| !f.is_srgb())
-            .or(caps.formats.first().copied())
-            .ok_or_else(|| anyhow::anyhow!("surface has no formats"))?;
-
+    fn new(shared: Arc<crate::gpu::Gpu>) -> Gpu {
+        let device = &shared.device;
+        let format = shared.format;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("yuv"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -749,17 +708,13 @@ impl Gpu {
                 view_formats: &[],
             })
             .create_view(&Default::default());
-        Ok(Gpu {
-            instance,
-            adapter,
-            device,
-            queue,
+        Gpu {
+            shared,
             pipeline,
             layout,
             sampler,
-            format,
             dummy,
-        })
+        }
     }
 }
 
@@ -776,18 +731,12 @@ struct FrameTextures {
 /// the picture is stretched to the window.
 const FALLBACK_SIZES: [(u32, u32); 2] = [(1920, 1080), (960, 540)];
 
-/// Configures a surface, returning the error instead of panicking.
 fn configure(
     gpu: &Gpu,
     surface: &wgpu::Surface,
     config: &wgpu::SurfaceConfiguration,
 ) -> Result<(), wgpu::Error> {
-    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    surface.configure(&gpu.device, config);
-    match pollster::block_on(scope.pop()) {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
+    gpu.shared.configure(surface, config)
 }
 
 struct VideoWindow {
@@ -803,23 +752,7 @@ impl VideoWindow {
     fn new(gpu: &Gpu, window: Arc<Window>) -> anyhow::Result<VideoWindow> {
         let surface = gpu.instance.create_surface(window.clone())?;
         let size = window.inner_size();
-        let caps = surface.get_capabilities(&gpu.adapter);
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: gpu.format,
-            width: size.width.max(1),
-            height: size.height.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
-            desired_maximum_frame_latency: 2,
-            alpha_mode: caps
-                .alpha_modes
-                .first()
-                .copied()
-                .unwrap_or(wgpu::CompositeAlphaMode::Auto),
-            view_formats: vec![],
-            color_space: wgpu::SurfaceColorSpace::Auto,
-        };
-        let mut config = config;
+        let mut config = gpu.surface_config(&surface, size.width, size.height);
         if let Err(e) = configure(gpu, &surface, &config) {
             // Seen with the CPU renderer (no GPU, e.g. in a VM) on a
             // fullscreen window.

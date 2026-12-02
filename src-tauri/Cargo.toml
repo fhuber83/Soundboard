@@ -9,20 +9,22 @@ license = "MIT"
 ab_glyph = "0.2"
 anyhow = "1.0.104"
 crossbeam-channel = "0.5.17"
+egui = { version = "0.38", features = ["default_fonts", "monochrome_emoji_fonts"] }
+egui-wgpu = { version = "0.38", default-features = false }
+egui-winit = { version = "0.38", default-features = false, features = ["clipboard", "links", "wayland", "x11"] }
 elgato-streamdeck = "0.14.0"
 env_logger = "0.11.11"
 epaint_default_fonts = { version = "0.38", features = ["monochrome_emoji_fonts"] }
 ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "format", "software-resampling", "software-scaling"] }
+global-hotkey = "0.10"
 image = "0.25.10"
+interprocess = "2"
 log = "0.4.35"
 pollster = "1.0.3"
+rfd = "0.18"
 rodio = "0.23.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-tauri = { version = "2", features = ["protocol-asset"] }
-tauri-plugin-dialog = "2"
-tauri-plugin-global-shortcut = "2"
-tauri-plugin-single-instance = "2"
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "vulkan", "dx12", "gles", "parking_lot"] }
 winit = "0.30"
 
@@ -30,9 +32,6 @@ winit = "0.30"
 # Link the FFmpeg built by scripts/build-ffmpeg.sh statically (Linux release
 # builds; set PKG_CONFIG_PATH to its lib/pkgconfig).
 static-ffmpeg = ["ffmpeg-next/static"]
-
-[build-dependencies]
-tauri-build = { version = "2", features = [] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14.1", features = ["global_shortcuts"] }

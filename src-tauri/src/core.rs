@@ -64,7 +64,7 @@ pub struct Core {
     pub deck: DeckState,
     pub hotkeys: Hotkeys,
     bindings: Mutex<Option<Vec<Binding>>>,
-    video: Option<VideoPlayer>,
+    video: VideoPlayer,
     /// Position of the monitor showing the main window: videos go
     /// fullscreen there. Kept up to date by the UI.
     pub main_monitor: Mutex<Option<(i32, i32)>>,
@@ -101,8 +101,9 @@ pub fn config_path() -> anyhow::Result<PathBuf> {
 }
 
 impl Core {
-    /// Loads the config and starts the worker threads.
-    pub fn start(events: Events, config_path: PathBuf) -> Arc<Core> {
+    /// Loads the config and starts the worker threads. `video` controls
+    /// the player, which runs in the app's event loop.
+    pub fn start(events: Events, config_path: PathBuf, video: VideoPlayer) -> Arc<Core> {
         let config = Config::load(&config_path);
         log::info!("config: {}", config_path.display());
         let (deck_tx, deck_rx) = crossbeam_channel::unbounded();
@@ -117,9 +118,6 @@ impl Core {
             })
         };
         let audio = audio::spawn(audio_events);
-        let video = VideoPlayer::spawn(events.clone(), audio.clone())
-            .inspect_err(|e| log::error!("video player failed to start: {e:#}"))
-            .ok();
         let brightness = config.settings.deck_brightness;
         let core = Arc::new(Core {
             events,
@@ -142,6 +140,11 @@ impl Core {
     /// before exiting.
     pub fn shutdown(&self) {
         deck::shutdown(&self.deck_tx);
+    }
+
+    /// The audio engine, for the video player's soundtracks.
+    pub fn audio(&self) -> Sender<AudioCmd> {
+        self.audio.clone()
     }
 
     pub fn config(&self) -> Config {
@@ -197,6 +200,7 @@ impl Core {
         self.play_button(&button, &settings);
     }
 
+    #[expect(dead_code, reason = "used by the settings/editor UI (egui phase 3)")]
     /// Plays an unsaved button (the editor's "Test" button).
     pub fn preview(&self, button: &Button) {
         let settings = self.config.read().unwrap().settings.clone();
@@ -229,18 +233,11 @@ impl Core {
     pub fn stop_all(&self) {
         let _ = self.audio.send(AudioCmd::StopAll);
         let close = self.config.read().unwrap().settings.video_close_on_end;
-        if let Some(v) = &self.video {
-            v.send(VideoCmd::Stop { close });
-        }
+        self.video.send(VideoCmd::Stop { close });
     }
 
     fn play_video(&self, button: &Button, settings: &Settings) {
-        let Some(video) = &self.video else {
-            self.events
-                .send(Event::Error("Video playback is unavailable".into()));
-            return;
-        };
-        video.send(VideoCmd::Play(video::PlayRequest {
+        self.video.send(VideoCmd::Play(video::PlayRequest {
             id: button.id.clone(),
             path: PathBuf::from(&button.path),
             volume: button.volume,
@@ -297,15 +294,13 @@ impl Core {
         }
 
         // Keep the first few button videos opened for an instant start.
-        if let Some(v) = &self.video {
-            v.send(VideoCmd::SetPreloads(
-                cfg.buttons
-                    .iter()
-                    .filter(|b| s.video_preload && b.kind == MediaKind::Video && !b.path.is_empty())
-                    .map(|b| PathBuf::from(&b.path))
-                    .collect(),
-            ));
-        }
+        self.video.send(VideoCmd::SetPreloads(
+            cfg.buttons
+                .iter()
+                .filter(|b| s.video_preload && b.kind == MediaKind::Video && !b.path.is_empty())
+                .map(|b| PathBuf::from(&b.path))
+                .collect(),
+        ));
     }
 
     /// Configs from before multi-deck support store key indices without a
