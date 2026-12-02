@@ -370,9 +370,10 @@ async fn pick_files(app: AppHandle, multiple: bool, images: bool) -> Vec<String>
         dialog
             .add_filter(
                 "Audio & video",
+                // Same list as MEDIA_EXT in ui/app.js.
                 &[
-                    "mp3", "wav", "ogg", "flac", "m4a", "aac", "mp4", "webm", "mkv", "mov", "m4v",
-                    "ogv",
+                    "mp3", "wav", "ogg", "oga", "opus", "flac", "m4a", "aac", "mp4", "webm", "mkv",
+                    "mov", "m4v", "ogv", "avi",
                 ],
             )
             .add_filter("All files", &["*"])

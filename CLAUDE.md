@@ -23,6 +23,8 @@ Cross-build for Windows from Linux: `FFMPEG_DIR=/path/to/ffmpeg-win64-lgpl-share
 
 `SOUNDBOARD_HWDEC=cuda|vaapi|vulkan|d3d11va|dxva2|none` forces a video decoder backend (default: first that works).
 
+`SOUNDBOARD_TEST_MEDIA=/dir cargo test --manifest-path src-tauri/Cargo.toml media_matrix -- --ignored --nocapture` decodes every file in `/dir` (once and looped) and prints decoder, frame count, video/audio length and timestamp problems. Run it with `--features static-ffmpeg` to check what release builds can play.
+
 Logging uses `env_logger` (default level `info`; override with `RUST_LOG`). UI code logs to the backend through the `ui_log` command, because WebView consoles aren't visible in release builds.
 
 `SOUNDBOARD_CONFIG=/path/to/file.json` points the app at a different config file. Use it to test without touching your real config.

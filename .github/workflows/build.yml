@@ -25,7 +25,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libudev-dev libasound2-dev libva-dev zlib1g-dev nasm clang pkg-config
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libudev-dev libasound2-dev libva-dev zlib1g-dev nasm meson ninja-build clang pkg-config
 
       # Static, trimmed LGPL build linked into the binary, so the packages
       # run on any recent distro (scripts/build-ffmpeg.sh).

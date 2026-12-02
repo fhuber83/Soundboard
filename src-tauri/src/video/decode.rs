@@ -30,6 +30,11 @@ const QUEUE_FRAMES_MAX: usize = 48;
 /// Audio (seconds) the decoder keeps buffered ahead of playback.
 const AUDIO_AHEAD: f64 = 0.5;
 const AUDIO_AHEAD_MAX: f64 = 4.0;
+/// Packets the hardware decoder gets to produce the first picture.
+const HW_FIRST_FRAME_PACKETS: usize = 200;
+/// Unplayed soundtrack beyond this is dropped: its output stopped playing
+/// (the clock then runs on wall time), so it would only pile up in memory.
+const AUDIO_DROP: f64 = 30.0;
 
 /// A decoded picture in system memory: NV12, or YUV 4:2:0 planar.
 pub struct VideoFrame {
@@ -255,12 +260,40 @@ unsafe extern "C" fn get_format(
     }
 }
 
+/// The decoder for `id`, with the hardware format to use if any. FFmpeg's
+/// default can be a software-only library (libdav1d for AV1) while its own
+/// decoder of the same name supports the hardware: prefer that one then.
+fn pick_decoder(
+    id: codec::Id,
+    allow_hw: bool,
+) -> anyhow::Result<(
+    ffmpeg::Codec,
+    Option<(&'static HwDevice, ffi::AVPixelFormat)>,
+)> {
+    let default = decoder::find(id).ok_or_else(|| anyhow!("no decoder for {id:?}"))?;
+    let Some(dev) = hw_device().filter(|_| allow_hw) else {
+        return Ok((default, None));
+    };
+    if let Some(fmt) = hw_pix_fmt(&default, dev) {
+        return Ok((default, Some((dev, fmt))));
+    }
+    // SAFETY: returns a static string for any id.
+    let name = unsafe { CStr::from_ptr(ffi::avcodec_get_name(id.into())) };
+    let native = decoder::find_by_name(&name.to_string_lossy());
+    if let Some(native) = native
+        && let Some(fmt) = hw_pix_fmt(&native, dev)
+    {
+        return Ok((native, Some((dev, fmt))));
+    }
+    Ok((default, None))
+}
+
 fn open_video_decoder(
     stream: &ffmpeg::format::stream::Stream,
+    allow_hw: bool,
 ) -> anyhow::Result<(decoder::Video, Option<&'static str>)> {
     let mut ctx = codec::context::Context::from_parameters(stream.parameters())?;
-    let codec = decoder::find(ctx.id()).ok_or_else(|| anyhow!("no decoder for {:?}", ctx.id()))?;
-    let hw = hw_device().and_then(|dev| Some((dev, hw_pix_fmt(&codec, dev)?)));
+    let (codec, hw) = pick_decoder(ctx.id(), allow_hw)?;
     match hw {
         Some((dev, fmt)) => {
             // SAFETY: the context isn't opened yet; it takes its own device reference.
@@ -300,6 +333,8 @@ struct AudioDec {
     /// Samples to drop (negative) or silence to insert (positive) before the
     /// first decoded sample, so audio lines up with the first video frame.
     align: i64,
+    /// `align` at the start of the file, restored on every loop.
+    start_align: i64,
 }
 
 /// An opened file with decoders, positioned so the first video frame is
@@ -326,6 +361,8 @@ pub struct Prepared {
     video_end: f64,
     /// Audio samples pushed in total (for loop alignment).
     samples_out: u64,
+    /// `samples_out` when the current loop iteration started.
+    iteration_start: u64,
     eof: bool,
 }
 
@@ -336,6 +373,18 @@ unsafe impl Send for Prepared {}
 
 impl Prepared {
     pub fn open(path: &Path) -> anyhow::Result<Prepared> {
+        match Self::open_with(path, true) {
+            Err(e) if hw_device().is_some() => {
+                // E.g. a GPU without AV1 decoding, where FFmpeg's AV1
+                // decoder has no software fallback of its own.
+                log::warn!("{e:#}; retrying with software decoding");
+                Self::open_with(path, false)
+            }
+            r => r,
+        }
+    }
+
+    fn open_with(path: &Path, allow_hw: bool) -> anyhow::Result<Prepared> {
         let input =
             ffmpeg::format::input(path).with_context(|| format!("opening {}", path.display()))?;
         let vstream = input
@@ -355,7 +404,7 @@ impl Prepared {
             ffi::AV_NOPTS_VALUE => 0.0,
             t => t as f64 * video_tb,
         };
-        let (vdec, hw) = open_video_decoder(&vstream)
+        let (vdec, hw) = open_video_decoder(&vstream, allow_hw)
             .with_context(|| format!("video decoder for {}", path.display()))?;
 
         let audio = match input.streams().best(media::Type::Audio) {
@@ -381,6 +430,7 @@ impl Prepared {
                             channels,
                             rate,
                             align,
+                            start_align: align,
                         })
                     }
                     Err(e) => {
@@ -408,10 +458,18 @@ impl Prepared {
             loop_base: 0.0,
             video_end: 0.0,
             samples_out: 0,
+            iteration_start: 0,
             eof: false,
         };
+        let mut packets = 0;
         while p.frames.is_empty() && !p.eof {
             p.step(false)?;
+            packets += 1;
+            // A hardware decoder that can't handle the stream fails on every
+            // packet; don't read the whole file before falling back.
+            if p.hw.is_some() && packets > HW_FIRST_FRAME_PACKETS {
+                bail!("{}: hardware decoder produced no picture", path.display());
+            }
         }
         if p.frames.is_empty() {
             bail!("{}: no video frames could be decoded", path.display());
@@ -467,20 +525,27 @@ impl Prepared {
     fn rewind(&mut self) -> anyhow::Result<()> {
         self.input.seek(0, ..0)?;
         self.vdec.flush();
-        let audio_secs = match &mut self.audio {
+        match &mut self.audio {
             Some(a) => {
                 a.dec.flush();
-                a.align = 0;
-                self.samples_out as f64 / (a.rate as f64 * a.channels as f64)
+                a.align = a.start_align;
+                // An iteration lasts as long as its longer track: pad the
+                // audio with silence to the end of the video, so the next
+                // iteration starts on both at the same time.
+                let ch = a.channels as u64;
+                let video = (self.video_end * a.rate as f64).ceil() as u64 * ch;
+                let audio = self.samples_out - self.iteration_start;
+                if video > audio {
+                    let pad = (video - audio) as usize;
+                    self.samples.extend(std::iter::repeat_n(0.0, pad));
+                    self.samples_out += pad as u64;
+                }
+                self.iteration_start = self.samples_out;
+                // The audio clock decides when the next iteration starts.
+                self.loop_base = self.samples_out as f64 / (a.rate as f64 * ch as f64);
             }
-            None => 0.0,
-        };
-        // With audio, the next iteration starts where its samples continue.
-        self.loop_base = if self.audio.is_some() {
-            audio_secs
-        } else {
-            self.loop_base + self.video_end
-        };
+            None => self.loop_base += self.video_end,
+        }
         self.video_end = 0.0;
         Ok(())
     }
@@ -544,11 +609,19 @@ impl Prepared {
             if decoded.samples() == 0 {
                 continue;
             }
-            let src_layout = if decoded.channel_layout().channels() == decoded.channels() as i32 {
-                decoded.channel_layout()
-            } else {
-                ChannelLayout::default(decoded.channels() as i32)
+            // An unspecified layout (e.g. PCM in AVI) is replaced by the
+            // default one inside swresample, which then rejects every frame
+            // as changed input: use the default layout up front.
+            // SAFETY: reading a plain field of a valid frame.
+            let unspec = unsafe {
+                (*decoded.as_ptr()).ch_layout.order == ffi::AVChannelOrder::AV_CHANNEL_ORDER_UNSPEC
             };
+            let src_layout =
+                if !unspec && decoded.channel_layout().channels() == decoded.channels() as i32 {
+                    decoded.channel_layout()
+                } else {
+                    ChannelLayout::default(decoded.channels() as i32)
+                };
             decoded.set_channel_layout(src_layout);
             let key = (decoded.format(), decoded.channels(), decoded.rate());
             if a.resampler.as_ref().is_none_or(|(_, k)| *k != key) {
@@ -698,7 +771,10 @@ pub fn run(mut p: Prepared, queue: Arc<FrameQueue>, audio: Option<AudioStream>, 
         if let Some(a) = &audio
             && !p.samples.is_empty()
         {
-            a.push(std::mem::take(&mut p.samples));
+            let samples = std::mem::take(&mut p.samples);
+            if a.buffered() < AUDIO_DROP {
+                a.push(samples);
+            }
         }
     };
     flush(&mut p);
@@ -786,5 +862,98 @@ mod tests {
             Orientation::from_display_matrix(&matrix(180.0, false)),
             o(false, true, true)
         );
+    }
+}
+
+/// Decodes every file in `$SOUNDBOARD_TEST_MEDIA` and prints a report:
+///
+///   SOUNDBOARD_TEST_MEDIA=/path/to/clips cargo test --manifest-path \
+///     src-tauri/Cargo.toml media_matrix -- --ignored --nocapture
+///
+/// Set `SOUNDBOARD_HWDEC` to test a particular (or no) hardware decoder.
+#[cfg(test)]
+mod media_matrix {
+    use super::{Prepared, ffmpeg};
+
+    struct Report {
+        hw: &'static str,
+        frames: usize,
+        video_secs: f64,
+        audio_secs: Option<f64>,
+        problems: Vec<String>,
+    }
+
+    fn decode(path: &std::path::Path, looped: bool) -> anyhow::Result<Report> {
+        let mut p = Prepared::open(path)?;
+        let fmt = p.audio_format();
+        let mut r = Report {
+            hw: "",
+            frames: 0,
+            video_secs: 0.0,
+            audio_secs: None,
+            problems: vec![],
+        };
+        let mut last = f64::NEG_INFINITY;
+        let mut samples = 0usize;
+        let mut loops = 0;
+        let mut base = p.loop_base;
+        loop {
+            for f in p.frames.drain(..) {
+                if f.pts <= last {
+                    r.problems
+                        .push(format!("pts {:.3} after {:.3}", f.pts, last));
+                }
+                last = f.pts;
+                r.frames += 1;
+            }
+            samples += std::mem::take(&mut p.samples).len();
+            if p.eof || loops == 2 {
+                break;
+            }
+            if r.frames > 100_000 {
+                anyhow::bail!("runaway decode");
+            }
+            p.step(looped)?;
+            if p.loop_base != base {
+                base = p.loop_base;
+                loops += 1;
+            }
+        }
+        r.hw = p.hw.unwrap_or("cpu");
+        r.video_secs = last.max(0.0) + p.frame_dur;
+        r.audio_secs = fmt.map(|(ch, rate)| samples as f64 / (ch as f64 * rate as f64));
+        r.problems.truncate(3);
+        Ok(r)
+    }
+
+    #[test]
+    #[ignore]
+    fn media_matrix() {
+        super::init();
+        let _ = &ffmpeg::init;
+        let dir = std::env::var("SOUNDBOARD_TEST_MEDIA").expect("SOUNDBOARD_TEST_MEDIA");
+        let mut paths: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        paths.sort();
+        for path in paths {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            for looped in [false, true] {
+                let mode = if looped { "loop" } else { "once" };
+                match std::panic::catch_unwind(|| decode(&path, looped)) {
+                    Ok(Ok(r)) => println!(
+                        "MATRIX {name:20} {mode} {:7} {:5} frames  video {:6.2}s  audio {:>7}  {}",
+                        r.hw,
+                        r.frames,
+                        r.video_secs,
+                        r.audio_secs.map_or("-".into(), |a| format!("{a:.2}s")),
+                        r.problems.join("; ")
+                    ),
+                    Ok(Err(e)) => println!("MATRIX {name:20} {mode} ERROR {e:#}"),
+                    Err(_) => println!("MATRIX {name:20} {mode} PANIC"),
+                }
+            }
+        }
     }
 }
