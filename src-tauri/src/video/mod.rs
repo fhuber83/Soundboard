@@ -342,10 +342,17 @@ impl Player {
         let mut attrs = Window::default_attributes()
             .with_title("Soundboard – Video")
             .with_inner_size(LogicalSize::new(960.0, 540.0))
-            .with_fullscreen(fullscreen)
             .with_window_level(level)
             .with_visible(false)
             .with_active(false);
+        // On Windows the swap chain is created while the window is still
+        // windowed and it goes fullscreen afterwards: creating a DXGI swap
+        // chain for a window that starts out fullscreen failed with
+        // DXGI_ERROR_INVALID_CALL (seen with the CPU renderer in a VM).
+        #[cfg(not(windows))]
+        {
+            attrs = attrs.with_fullscreen(fullscreen.clone());
+        }
         #[cfg(target_os = "linux")]
         {
             use winit::platform::{
@@ -359,7 +366,12 @@ impl Player {
             self.gpu = Some(Gpu::new(el, window.clone())?);
         }
         let gpu = self.gpu.as_ref().unwrap();
-        self.win = Some(VideoWindow::new(gpu, window)?);
+        let win = VideoWindow::new(gpu, window)?;
+        #[cfg(windows)]
+        if fullscreen.is_some() {
+            win.window.set_fullscreen(fullscreen);
+        }
+        self.win = Some(win);
         Ok(())
     }
 
@@ -641,6 +653,9 @@ impl Gpu {
                     wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
                 ..Default::default()
             }))?;
+        // wgpu panics on uncaught errors by default, which would take down
+        // the video thread and with it all video playback.
+        device.on_uncaptured_error(Arc::new(|e| log::error!("video renderer: {e}")));
 
         // The shader outputs gamma-encoded values: use a non-sRGB target.
         let caps = surface.get_capabilities(&adapter);
@@ -760,6 +775,24 @@ struct FrameTextures {
     display: (f64, f64),
 }
 
+/// Swap chain sizes tried when the window's own size cannot be configured;
+/// the picture is stretched to the window.
+const FALLBACK_SIZES: [(u32, u32); 2] = [(1920, 1080), (960, 540)];
+
+/// Configures a surface, returning the error instead of panicking.
+fn configure(
+    gpu: &Gpu,
+    surface: &wgpu::Surface,
+    config: &wgpu::SurfaceConfiguration,
+) -> Result<(), wgpu::Error> {
+    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    surface.configure(&gpu.device, config);
+    match pollster::block_on(scope.pop()) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
 struct VideoWindow {
     // Dropped before the window it draws to.
     surface: wgpu::Surface<'static>,
@@ -789,7 +822,29 @@ impl VideoWindow {
             view_formats: vec![],
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
-        surface.configure(&gpu.device, &config);
+        let mut config = config;
+        if let Err(e) = configure(gpu, &surface, &config) {
+            // Seen with the CPU renderer (no GPU, e.g. in a VM) on a
+            // fullscreen window.
+            log::warn!("cannot render at {}x{}: {e}", config.width, config.height);
+            let mut last = e;
+            let ok = FALLBACK_SIZES.iter().any(|&size| {
+                (config.width, config.height) = size;
+                match configure(gpu, &surface, &config) {
+                    Ok(()) => {
+                        log::info!("rendering video at {}x{} instead", size.0, size.1);
+                        true
+                    }
+                    Err(e) => {
+                        last = e;
+                        false
+                    }
+                }
+            });
+            if !ok {
+                anyhow::bail!("cannot set up video output: {last}");
+            }
+        }
         Ok(VideoWindow {
             surface,
             config,
@@ -811,9 +866,15 @@ impl VideoWindow {
         if width == 0 || height == 0 {
             return;
         }
-        self.config.width = width;
-        self.config.height = height;
-        self.surface.configure(&gpu.device, &self.config);
+        let old = (self.config.width, self.config.height);
+        (self.config.width, self.config.height) = (width, height);
+        if let Err(e) = configure(gpu, &self.surface, &self.config) {
+            log::warn!("cannot render at {width}x{height}: {e}");
+            (self.config.width, self.config.height) = old;
+            if let Err(e) = configure(gpu, &self.surface, &self.config) {
+                log::error!("video output lost: {e}");
+            }
+        }
         self.window.request_redraw();
     }
 
@@ -874,7 +935,9 @@ impl VideoWindow {
             wgpu::CurrentSurfaceTexture::Success(t)
             | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&gpu.device, &self.config);
+                if let Err(e) = configure(gpu, &self.surface, &self.config) {
+                    log::error!("video output lost: {e}");
+                }
                 return;
             }
             _ => return,
