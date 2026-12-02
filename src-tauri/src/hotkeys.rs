@@ -11,10 +11,12 @@
 //! `KeyboardEvent.code` value (`KeyA`, `Digit1`, `F5`, `Numpad3`, ...).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
+
+use crate::core::{Core, Event, Events};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -47,17 +49,25 @@ impl Hotkeys {
         self.status.lock().unwrap().clone()
     }
 
-    fn set_status(&self, app: &AppHandle, status: HotkeyStatus) {
+    fn set_status(&self, events: &Events, status: HotkeyStatus) {
         for m in &status.messages {
             log::warn!("hotkeys: {m}");
         }
         *self.status.lock().unwrap() = status.clone();
-        let _ = app.emit("hotkey-status", status);
+        events.send(Event::HotkeyStatus(status));
     }
 }
 
 pub fn use_portal() -> bool {
     cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+/// The Tauri app, for the global-shortcut plugin (until it is replaced).
+static TAURI_APP: OnceLock<AppHandle> = OnceLock::new();
+
+/// Call during app setup, before the first `apply`.
+pub fn set_tauri_app(app: AppHandle) {
+    let _ = TAURI_APP.set(app);
 }
 
 /// The plugin must be registered during app setup even when unused.
@@ -68,8 +78,8 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
             if event.state() != ShortcutState::Pressed {
                 return;
             }
-            let actions = app
-                .state::<crate::AppState>()
+            let core = app.state::<Arc<Core>>();
+            let actions = core
                 .hotkeys
                 .plugin_map
                 .lock()
@@ -78,40 +88,42 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
                 .cloned()
                 .unwrap_or_default();
             for action in actions {
-                crate::dispatch(app, &action);
+                core.dispatch(&action);
             }
         })
         .build()
 }
 
 /// (Re-)register all hotkeys. Called on startup and whenever the config changes.
-pub fn apply(app: &AppHandle, bindings: Vec<(String, Action, String)>) {
+pub fn apply(core: &Arc<Core>, bindings: Vec<(String, Action, String)>) {
     if use_portal() {
         #[cfg(target_os = "linux")]
-        portal::apply(app, bindings);
+        portal::apply(core, bindings);
     } else {
-        apply_plugin(app, bindings);
+        apply_plugin(core, bindings);
     }
 }
 
 /// Asks the desktop to show its shortcut configuration UI (portal v2+).
-pub fn configure(app: &AppHandle) -> Result<(), String> {
+pub fn configure(core: &Core) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     if use_portal() {
-        let state = app.state::<crate::AppState>();
-        let guard = state.hotkeys.portal.lock().unwrap();
+        let guard = core.hotkeys.portal.lock().unwrap();
         let running = guard
             .as_ref()
             .ok_or("The shortcuts portal is not running")?;
         return running.configure.try_send(()).map_err(|e| e.to_string());
     }
-    let _ = app;
+    let _ = core;
     Err("Only available on Wayland".into())
 }
 
-fn apply_plugin(app: &AppHandle, bindings: Vec<(String, Action, String)>) {
+fn apply_plugin(core: &Core, bindings: Vec<(String, Action, String)>) {
     use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
-    let state = app.state::<crate::AppState>();
+    let Some(app) = TAURI_APP.get() else {
+        log::error!("hotkeys: set_tauri_app was not called");
+        return;
+    };
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
 
@@ -135,9 +147,9 @@ fn apply_plugin(app: &AppHandle, bindings: Vec<(String, Action, String)>) {
             ));
         }
     }
-    *state.hotkeys.plugin_map.lock().unwrap() = map;
-    state.hotkeys.set_status(
-        app,
+    *core.hotkeys.plugin_map.lock().unwrap() = map;
+    core.hotkeys.set_status(
+        &core.events,
         HotkeyStatus {
             backend: "global".into(),
             active: true,
@@ -221,24 +233,36 @@ mod portal {
         pub configure: tokio::sync::mpsc::Sender<()>,
     }
 
-    pub fn apply(app: &AppHandle, bindings: Vec<(String, Action, String)>) {
-        let state = app.state::<crate::AppState>();
+    /// Runs the portal sessions (they live as long as the app).
+    fn runtime() -> &'static tokio::runtime::Runtime {
+        static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        RT.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("hotkeys")
+                .enable_all()
+                .build()
+                .expect("starting the hotkey runtime")
+        })
+    }
+
+    pub fn apply(core: &Arc<Core>, bindings: Vec<(String, Action, String)>) {
         // Close the previous session; the new one carries the full set.
-        if let Some(old) = state.hotkeys.portal.lock().unwrap().take() {
+        if let Some(old) = core.hotkeys.portal.lock().unwrap().take() {
             let _ = old.stop.send(());
         }
         let (stop_tx, stop_rx) = oneshot::channel();
         let (cfg_tx, cfg_rx) = tokio::sync::mpsc::channel(1);
-        *state.hotkeys.portal.lock().unwrap() = Some(Running {
+        *core.hotkeys.portal.lock().unwrap() = Some(Running {
             stop: stop_tx,
             configure: cfg_tx,
         });
 
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            if let Err(e) = run(&app, bindings, stop_rx, cfg_rx).await {
-                app.state::<crate::AppState>().hotkeys.set_status(
-                    &app,
+        let core = core.clone();
+        runtime().spawn(async move {
+            if let Err(e) = run(&core, bindings, stop_rx, cfg_rx).await {
+                core.hotkeys.set_status(
+                    &core.events,
                     HotkeyStatus {
                         backend: "portal".into(),
                         active: false,
@@ -290,7 +314,7 @@ mod portal {
     }
 
     async fn run(
-        app: &AppHandle,
+        core: &Core,
         bindings: Vec<(String, Action, String)>,
         mut stop: oneshot::Receiver<()>,
         mut configure: tokio::sync::mpsc::Receiver<()>,
@@ -354,8 +378,8 @@ mod portal {
                 Err(e) => messages.push(format!("Shortcut binding was not confirmed: {e}")),
             }
         }
-        app.state::<crate::AppState>().hotkeys.set_status(
-            app,
+        core.hotkeys.set_status(
+            &core.events,
             HotkeyStatus {
                 backend: "portal".into(),
                 active: true,
@@ -368,7 +392,7 @@ mod portal {
                 _ = &mut stop => break,
                 Some(()) = configure.recv() => {
                     if let Err(e) = gs.configure_shortcuts(&session, None, Default::default()).await {
-                        let _ = app.emit("app-error", format!("Could not open the desktop's shortcut settings: {e}"));
+                        core.events.error(format!("Could not open the desktop's shortcut settings: {e}"));
                     }
                 }
                 ev = activated.next() => {
@@ -376,7 +400,7 @@ mod portal {
                     // Signals only reach the session owner (us), and previous
                     // sessions are closed before a new one is created.
                     if let Some(action) = actions.get(ev.shortcut_id()) {
-                        crate::dispatch(app, action);
+                        core.dispatch(action);
                     }
                 }
             }

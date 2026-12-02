@@ -19,7 +19,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
-use tauri::{AppHandle, Emitter};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -28,6 +27,7 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId, WindowLevel};
 
 use crate::audio::{AudioCmd, AudioStream};
+use crate::core::Events;
 use decode::{FrameQueue, Prepared, VideoFrame};
 
 pub struct PlayRequest {
@@ -65,7 +65,7 @@ pub struct VideoPlayer {
 }
 
 impl VideoPlayer {
-    pub fn spawn(app: AppHandle, audio: Sender<AudioCmd>) -> anyhow::Result<VideoPlayer> {
+    pub fn spawn(events: Events, audio: Sender<AudioCmd>) -> anyhow::Result<VideoPlayer> {
         decode::init();
         let (tx, rx) = crossbeam_channel::bounded(1);
         std::thread::Builder::new()
@@ -80,7 +80,7 @@ impl VideoPlayer {
                 };
                 let proxy = event_loop.create_proxy();
                 let _ = tx.send(Ok(proxy.clone()));
-                let mut player = Player::new(app, audio, proxy);
+                let mut player = Player::new(events, audio, proxy);
                 if let Err(e) = event_loop.run_app(&mut player) {
                     log::error!("video event loop: {e}");
                 }
@@ -190,7 +190,7 @@ const MAX_PRELOADS: usize = 8;
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 struct Player {
-    app: AppHandle,
+    events: Events,
     audio: Sender<AudioCmd>,
     proxy: EventLoopProxy<UserEvent>,
     gpu: Option<Gpu>,
@@ -204,9 +204,9 @@ struct Player {
 }
 
 impl Player {
-    fn new(app: AppHandle, audio: Sender<AudioCmd>, proxy: EventLoopProxy<UserEvent>) -> Self {
+    fn new(events: Events, audio: Sender<AudioCmd>, proxy: EventLoopProxy<UserEvent>) -> Self {
         Player {
-            app,
+            events,
             audio,
             proxy,
             gpu: None,
@@ -221,8 +221,7 @@ impl Player {
     }
 
     fn error(&self, msg: String) {
-        log::error!("{msg}");
-        let _ = self.app.emit("app-error", msg);
+        self.events.error(msg);
     }
 
     fn play(&mut self, el: &ActiveEventLoop, req: PlayRequest) {
@@ -380,9 +379,7 @@ impl Player {
     fn tick(&mut self) {
         let Some(p) = &mut self.playing else { return };
         if let Some(e) = p.session.queue.take_error() {
-            let msg = format!("Cannot play video: {e}");
-            log::error!("{msg}");
-            let _ = self.app.emit("app-error", msg);
+            self.events.error(format!("Cannot play video: {e}"));
         }
         match &mut p.clock {
             None => {

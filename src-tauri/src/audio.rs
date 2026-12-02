@@ -18,9 +18,9 @@ use rodio::buffer::SamplesBuffer;
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
 
 use crate::config::PlayMode;
+use crate::core::{Event, Events};
 
 pub enum AudioCmd {
     Play {
@@ -124,7 +124,7 @@ fn open_decoder(path: &std::path::Path) -> anyhow::Result<Decoder<std::io::BufRe
 }
 
 struct Engine {
-    app: AppHandle,
+    events: Events,
     tx: Sender<AudioCmd>,
     /// Fully decoded files; cloning a `SamplesBuffer` only bumps an `Arc`.
     cache: HashMap<PathBuf, SamplesBuffer>,
@@ -139,9 +139,7 @@ struct Engine {
 
 impl Engine {
     fn error(&self, msg: impl Into<String>) {
-        let msg = msg.into();
-        log::error!("{msg}");
-        let _ = self.app.emit("app-error", msg);
+        self.events.error(msg);
     }
 
     fn configure(
@@ -312,9 +310,8 @@ impl Engine {
         self.playing.retain(|i| !i.finished());
         let now: BTreeSet<String> = self.playing.iter().map(|i| i.id.clone()).collect();
         if now != self.last_reported {
-            let _ = self
-                .app
-                .emit("audio-playing", now.iter().collect::<Vec<_>>());
+            self.events
+                .send(Event::AudioPlaying(now.iter().cloned().collect()));
             self.last_reported = now;
         }
     }
@@ -337,19 +334,19 @@ fn append<S: Source + Send + 'static>(player: &Player, source: S, looped: bool) 
     }
 }
 
-pub fn spawn(app: AppHandle) -> Sender<AudioCmd> {
+pub fn spawn(events: Events) -> Sender<AudioCmd> {
     let (tx, rx) = crossbeam_channel::unbounded();
     let tx2 = tx.clone();
     std::thread::Builder::new()
         .name("audio".into())
-        .spawn(move || run(app, tx2, rx))
+        .spawn(move || run(events, tx2, rx))
         .expect("spawning audio thread");
     tx
 }
 
-fn run(app: AppHandle, tx: Sender<AudioCmd>, rx: Receiver<AudioCmd>) {
+fn run(events: Events, tx: Sender<AudioCmd>, rx: Receiver<AudioCmd>) {
     let mut engine = Engine {
-        app,
+        events,
         tx,
         cache: HashMap::new(),
         wanted: HashSet::new(),

@@ -1595,6 +1595,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "epaint_default_fonts"
+version = "0.38.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0ae6efb3ef44405ea764cb736c6886414b9b9dc4cc0ffb6fb0fb68dbc42da64"
+
+[[package]]
 name = "equator"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5306,13 +5312,14 @@ dependencies = [
 name = "soundboard"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "ashpd",
- "base64 0.23.1",
  "cpal",
  "crossbeam-channel",
  "elgato-streamdeck",
  "env_logger",
+ "epaint_default_fonts",
  "ffmpeg-next",
  "futures-util",
  "hidapi",

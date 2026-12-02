@@ -299,33 +299,21 @@ async function renderKey(w, h, { color, label, icon, playing, stop }) {
   return c.toDataURL("image/png");
 }
 
-// Last image sent per deck serial and key, so only changed keys go over USB.
-// Cleared whenever the set of connected decks changes (a replugged deck is blank).
-const deckSent = new Map();
+// The decks themselves are drawn by the backend; these images only fill the
+// deck view in the split pane.
 let deckRenderSeq = 0;
 async function renderDeck() {
   renderDeckView();
   const seq = ++deckRenderSeq;
   for (const deck of state.decks) {
-    const images = await renderDeckImages(deck, seq);
-    if (!images) return; // a newer render started
-    if (!images.length) continue;
-    const sent = deckSent.get(deck.serial) ?? new Map();
-    deckSent.set(deck.serial, sent);
-    for (const { key, png } of images) sent.set(key, png);
-    invoke("deck_set_images", { serial: deck.serial, images }).catch((e) => {
-      deckSent.delete(deck.serial);
-      toast(`Stream Deck: ${e}`);
-    });
+    if (!(await renderDeckImages(deck, seq))) return; // a newer render started
   }
 }
 
-/** Renders the keys of one deck that changed since the last send, or null if superseded. */
+/** Renders the preview images of one deck; false if superseded. */
 async function renderDeckImages(deck, seq) {
   const [w, h] = deck.imageSize;
   const stopKey = stopKeyOf(deck.serial);
-  const sent = deckSent.get(deck.serial);
-  const images = [];
   for (let key = 0; key < deck.keyCount; key++) {
     let png = null;
     if (stopKey === key) {
@@ -346,12 +334,10 @@ async function renderDeckImages(deck, seq) {
         }
       }
     }
-    if (seq !== deckRenderSeq) return null;
+    if (seq !== deckRenderSeq) return false;
     setKeyImage(deck.serial, key, png);
-    if (sent?.has(key) && sent.get(key) === png) continue;
-    images.push({ key, png });
   }
-  return images;
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1178,7 +1164,6 @@ async function init() {
   });
   await listen("deck-changed", (e) => {
     state.decks = e.payload;
-    deckSent.clear();
     deckViewKey = "";
     renderGrid();
     renderStatus();

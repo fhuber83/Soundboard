@@ -6,11 +6,12 @@ description = "Cross-platform soundboard with global hotkeys and Stream Deck sup
 license = "MIT"
 
 [dependencies]
+ab_glyph = "0.2"
 anyhow = "1.0.104"
-base64 = "0.23.1"
 crossbeam-channel = "0.5.17"
 elgato-streamdeck = "0.14.0"
 env_logger = "0.11.11"
+epaint_default_fonts = { version = "0.38", features = ["monochrome_emoji_fonts"] }
 ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "format", "software-resampling", "software-scaling"] }
 image = "0.25.10"
 log = "0.4.35"
@@ -37,7 +38,7 @@ tauri-build = { version = "2", features = [] }
 ashpd = { version = "0.14.1", features = ["global_shortcuts"] }
 cpal = { version = "0.18", features = ["pulseaudio"] }
 futures-util = "0.3.34"
-tokio = { version = "1.54.1", features = ["sync", "macros"] }
+tokio = { version = "1.54.1", features = ["sync", "macros", "rt-multi-thread"] }
 
 [target."cfg(windows)".dependencies]
 hidapi = { version = "2.6", features = ["windows-native"] }
