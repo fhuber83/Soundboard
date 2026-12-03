@@ -3704,6 +3704,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "wayland-backend",
+ "wayland-client",
  "wgpu",
  "winit",
 ]

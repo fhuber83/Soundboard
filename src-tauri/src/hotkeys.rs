@@ -90,7 +90,6 @@ pub fn apply(core: &Arc<Core>, bindings: Vec<Binding>) {
     }
 }
 
-#[expect(dead_code, reason = "used by the settings/editor UI (egui phase 3)")]
 /// Asks the desktop to show its shortcut configuration UI (portal v2+).
 pub fn configure(core: &Core) -> Result<(), String> {
     #[cfg(target_os = "linux")]
@@ -262,7 +261,6 @@ mod portal {
 
     pub struct Running {
         stop: oneshot::Sender<()>,
-        #[expect(dead_code, reason = "used by the settings/editor UI (egui phase 3)")]
         pub configure: tokio::sync::mpsc::Sender<()>,
     }
 

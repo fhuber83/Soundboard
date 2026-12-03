@@ -8,13 +8,15 @@ use std::time::Instant;
 
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
+use winit::keyboard::{ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::core::{Core, Event};
 use crate::gpu::Gpu;
-use crate::gui::{MainWindow, Request, SoundboardUi};
+use crate::gui::model::{AUDIO_EXT, IMAGE_EXT, VIDEO_EXT};
+use crate::gui::{MainWindow, Pick, Request, SoundboardUi};
 use crate::hotkeys::{self, Binding, GlobalHotkeys};
 use crate::video::{Player, VideoEvent};
 
@@ -25,8 +27,13 @@ pub enum AppEvent {
     Cli(Vec<String>),
     /// Hotkeys to register (global-hotkey backend).
     Hotkeys(Vec<Binding>),
-    /// Files chosen in the file dialog.
-    Picked(Vec<PathBuf>),
+    /// Files chosen in a file dialog.
+    Picked(Pick, Vec<PathBuf>),
+    /// Something for the UI arrived through a channel: redraw.
+    Repaint,
+    /// Files dragged over the window (Wayland, where winit has no drops).
+    #[cfg(target_os = "linux")]
+    FileDrag(crate::wayland_dnd::FileDrag),
 }
 
 pub struct App {
@@ -39,6 +46,7 @@ pub struct App {
     ui: SoundboardUi,
     /// A file dialog is open (only one at a time).
     picking: bool,
+    modifiers: ModifiersState,
 }
 
 impl App {
@@ -46,8 +54,14 @@ impl App {
         let hotkeys = (!hotkeys::use_portal())
             .then(|| GlobalHotkeys::new(&core))
             .flatten();
+        let wake = {
+            let proxy = proxy.clone();
+            Arc::new(move || {
+                let _ = proxy.send_event(AppEvent::Repaint);
+            })
+        };
         App {
-            ui: SoundboardUi::new(core.clone()),
+            ui: SoundboardUi::new(core.clone(), wake),
             core,
             proxy,
             player,
@@ -55,6 +69,7 @@ impl App {
             gpu: None,
             main: None,
             picking: false,
+            modifiers: ModifiersState::empty(),
         }
     }
 
@@ -73,6 +88,15 @@ impl App {
             attrs = WindowAttributesExtX11::with_name(attrs, crate::APP_ID, "main");
         }
         let window = Arc::new(el.create_window(attrs)?);
+        #[cfg(target_os = "linux")]
+        {
+            let proxy = self.proxy.clone();
+            if let Err(e) = crate::wayland_dnd::start(&window, move |d| {
+                let _ = proxy.send_event(AppEvent::FileDrag(d));
+            }) {
+                log::warn!("file drops from other apps won't work: {e:#}");
+            }
+        }
         let (gpu, surface) = Gpu::new(el, window.clone())?;
         let gpu = Arc::new(gpu);
         self.player.set_gpu(gpu.clone());
@@ -106,7 +130,7 @@ impl App {
         }
     }
 
-    fn pick_files(&mut self) {
+    fn pick_files(&mut self, pick: Pick) {
         if self.picking {
             return;
         }
@@ -115,26 +139,26 @@ impl App {
         let spawned = std::thread::Builder::new()
             .name("file-dialog".into())
             .spawn(move || {
-                let picked = pollster::block_on(
-                    rfd::AsyncFileDialog::new()
-                        .set_title("Add sounds")
-                        .add_filter(
-                            "Audio & video",
-                            &[
-                                crate::gui::model::AUDIO_EXT,
-                                crate::gui::model::VIDEO_EXT,
-                            ]
-                            .concat(),
-                        )
-                        .add_filter("All files", &["*"])
-                        .pick_files(),
-                );
-                let paths = picked
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|f| f.path().to_path_buf())
-                    .collect();
-                let _ = proxy.send_event(AppEvent::Picked(paths));
+                let media = [AUDIO_EXT, VIDEO_EXT].concat();
+                let dialog = rfd::AsyncFileDialog::new();
+                let dialog = match pick {
+                    Pick::Add => dialog.set_title("Add sounds").add_filter("Audio & video", &media),
+                    Pick::Media => dialog.set_title("Choose a file").add_filter("Audio & video", &media),
+                    Pick::Icon => dialog.set_title("Choose an icon").add_filter("Images", IMAGE_EXT),
+                }
+                .add_filter("All files", &["*"]);
+                let paths = if matches!(pick, Pick::Add) {
+                    pollster::block_on(dialog.pick_files())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|f| f.path().to_path_buf())
+                        .collect()
+                } else {
+                    pollster::block_on(dialog.pick_file())
+                        .map(|f| vec![f.path().to_path_buf()])
+                        .unwrap_or_default()
+                };
+                let _ = proxy.send_event(AppEvent::Picked(pick, paths));
             });
         if let Err(e) = spawned {
             self.picking = false;
@@ -174,11 +198,24 @@ impl ApplicationHandler<AppEvent> for App {
                     h.apply(&self.core, bindings);
                 }
             }
-            AppEvent::Picked(paths) => {
+            AppEvent::Picked(pick, paths) => {
                 self.picking = false;
                 if !paths.is_empty() {
-                    self.ui.add_files(&paths);
-                    self.request_redraw();
+                    self.ui.picked(pick, paths);
+                }
+                self.request_redraw();
+            }
+            AppEvent::Repaint => self.request_redraw(),
+            #[cfg(target_os = "linux")]
+            AppEvent::FileDrag(d) => {
+                use crate::wayland_dnd::FileDrag;
+                let pos = |x: f64, y: f64| egui::pos2(x as f32, y as f32);
+                if let Some(main) = &mut self.main {
+                    match d {
+                        FileDrag::Hover(x, y) => main.file_drag(Some(pos(x, y)), None),
+                        FileDrag::Leave => main.file_drag(None, None),
+                        FileDrag::Drop(x, y, paths) => main.file_drag(Some(pos(x, y)), Some(paths)),
+                    }
                 }
             }
         }
@@ -206,14 +243,23 @@ impl ApplicationHandler<AppEvent> for App {
                 main.redraw(gpu, |egui_ui| ui.show(egui_ui));
                 for req in std::mem::take(&mut self.ui.requests) {
                     match req {
-                        Request::PickFiles => self.pick_files(),
+                        Request::PickFiles(pick) => self.pick_files(pick),
                     }
                 }
                 return;
             }
-            WindowEvent::DroppedFile(path) => {
-                self.ui.add_files(std::slice::from_ref(path));
-                main.window.request_redraw();
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            // Key presses go to the UI first (hotkey capture, in-window
+            // hotkeys) with their physical key; egui only knows logical keys.
+            WindowEvent::KeyboardInput { event: key, .. }
+                if key.state == ElementState::Pressed
+                    && let PhysicalKey::Code(code) = key.physical_key =>
+            {
+                let typing = main.ctx.egui_wants_keyboard_input();
+                if self.ui.key_pressed(code, self.modifiers, key.repeat, typing) {
+                    main.window.request_redraw();
+                    return;
+                }
             }
             WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.track_monitor();

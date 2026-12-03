@@ -200,7 +200,6 @@ impl Core {
         self.play_button(&button, &settings);
     }
 
-    #[expect(dead_code, reason = "used by the settings/editor UI (egui phase 3)")]
     /// Plays an unsaved button (the editor's "Test" button).
     pub fn preview(&self, button: &Button) {
         let settings = self.config.read().unwrap().settings.clone();

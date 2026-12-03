@@ -1,5 +1,7 @@
 //! The main window: a winit window that egui draws into with wgpu.
 
+#[cfg(target_os = "linux")]
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -63,6 +65,29 @@ impl MainWindow {
         if self.state.on_window_event(&self.window, event).repaint {
             self.window.request_redraw();
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    /// A drag from another app that winit doesn't report (Wayland): files
+    /// hovering at `pos` (logical pixels), dropped if `dropped` is `Some`,
+    /// or gone with `pos == None`.
+    pub fn file_drag(&mut self, pos: Option<egui::Pos2>, dropped: Option<Vec<PathBuf>>) {
+        let input = self.state.egui_input_mut();
+        match pos {
+            Some(p) => input.events.push(egui::Event::PointerMoved(p)),
+            None => input.events.push(egui::Event::PointerGone),
+        }
+        input.hovered_files.clear();
+        match dropped {
+            Some(paths) => input.dropped_files.extend(
+                paths
+                    .into_iter()
+                    .map(|path| Arc::new(PathFile(path)) as egui::DroppedFileHandle),
+            ),
+            None if pos.is_some() => input.hovered_files.push(egui::HoveredFile::default()),
+            None => {}
+        }
+        self.window.request_redraw();
     }
 
     /// Runs the UI and draws the result.
@@ -135,5 +160,21 @@ impl MainWindow {
         for id in output.textures_delta.free.drain() {
             self.renderer.free_texture(&id);
         }
+    }
+}
+
+/// A dropped file for egui.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct PathFile(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl egui::DroppedFile for PathFile {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
     }
 }

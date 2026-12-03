@@ -12,6 +12,8 @@ mod gui;
 mod hotkeys;
 mod ipc;
 mod video;
+#[cfg(target_os = "linux")]
+mod wayland_dnd;
 
 use std::sync::Arc;
 

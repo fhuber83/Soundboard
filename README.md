@@ -7,12 +7,8 @@ open-source libraries and needs neither the Elgato software nor an account.
 A single native Rust binary: the UI is [egui](https://github.com/emilk/egui)
 on winit + wgpu, video is decoded with FFmpeg. No WebView, no Electron.
 
-> **Work in progress:** the UI is being moved from a web view (Tauri) to
-> egui. The current build has the button grid, Stop all, master volume,
-> adding files (drop onto the window or *+ Add*), status and error
-> messages. The button editor, settings and the Stream Deck view are being
-> rebuilt; until then, edit `config.json` (see [Configuration](#configuration))
-> or use a config made with an older version. Installers aren't built yet.
+> **Work in progress:** the UI has moved from a web view (Tauri) to egui.
+> Installers aren't built yet (see [Building](#building)).
 
 ## Features
 
@@ -115,8 +111,7 @@ over and doesn't work at the moment.
 - **Windows**: quit the official Elgato Stream Deck app first. It holds the
   device exclusively.
 
-*Being rebuilt in the egui UI* — the old web UI worked like this, and the
-new one will again: while a deck is connected, the main window is split: the library of sounds
+While a deck is connected, the main window is split: the library of sounds
 on the left, a live picture of each connected deck on the right. Drag a
 sound onto a key to assign it. Drag a key onto another key to move it (on
 the same deck, the two swap), and hold Ctrl to copy it to another deck
