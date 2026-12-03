@@ -70,6 +70,16 @@ jobs:
       - run: cargo test --manifest-path app/Cargo.toml ${{ matrix.features }}
       - run: cargo build --release --manifest-path app/Cargo.toml ${{ matrix.features }}
 
+      # build.rs copies the FFmpeg DLLs next to the exe; the installer takes
+      # them from there. Without them the installed app doesn't start.
+      - name: Check FFmpeg DLLs (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dlls = Get-ChildItem app/target/release -Filter *.dll
+          $dlls | ForEach-Object { $_.Name }
+          if (-not $dlls) { Write-Error "no FFmpeg DLLs in app/target/release"; exit 1 }
+
       # cargo-packager's cached AppRun gets mode 0764, which current
       # appimagetool rejects ("needs at least mode 0755"). Put a 0755 copy
       # in its cache first.
