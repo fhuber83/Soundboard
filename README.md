@@ -84,8 +84,8 @@ decoder or turn hardware decoding off; the log shows which one is used.
 
 **Windows** needs the MSVC build tools and a shared FFmpeg build: extract
 e.g. `win64-lgpl-shared` from BtbN/FFmpeg-Builds to `app/ffmpeg/` and
-set `FFMPEG_DIR` to that folder. The build copies the DLLs from its `bin/`
-next to `soundboard.exe`, which needs them there.
+set `FFMPEG_DIR` to that folder. `soundboard.exe` needs the DLLs from its
+`bin/` next to it (or put `app/ffmpeg/bin` on `PATH` for `cargo run`).
 
 ### Cross-compiling for Windows from Linux
 
@@ -109,7 +109,7 @@ Installers are built with [cargo-packager](https://github.com/crabnebula-dev/car
 cd app
 cargo build --release [--features static-ffmpeg]
 cargo packager --release -f deb,appimage   # Linux
-cargo packager --release -f nsis           # Windows (with FFMPEG_DIR set for the build)
+cargo packager --release -f nsis           # Windows: copy ffmpeg/bin/*.dll to target/release/ first
 ```
 
 The configuration is under `[package.metadata.packager]` in `app/Cargo.toml`.

@@ -64,8 +64,8 @@ publisher = "Friedrich Huber"
 category = "Music"
 out-dir = "target/packages"
 icons = ["icons/32x32.png", "icons/64x64.png", "icons/128x128.png", "icons/icon.png", "icons/icon.ico"]
-# The FFmpeg DLLs that build.rs copies next to the exe (Windows builds with
-# FFMPEG_DIR; matches nothing on Linux, where FFmpeg is linked statically).
+# The FFmpeg DLLs, copied next to the exe before packaging on Windows (see
+# build.yml; matches nothing on Linux, where FFmpeg is linked statically).
 resources = [{ src = "target/release/*.dll", target = "." }]
 
 [package.metadata.packager.deb]

@@ -43,8 +43,7 @@ jobs:
           scripts/build-ffmpeg.sh
           echo "PKG_CONFIG_PATH=$PWD/app/ffmpeg-static/lib/pkgconfig" >> "$GITHUB_ENV"
 
-      # Shared LGPL build. build.rs copies the DLLs next to the exe, and the
-      # installer bundles them from there (`resources` in app/Cargo.toml).
+      # Shared LGPL build; its DLLs get bundled with the installer.
       - name: FFmpeg (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -70,25 +69,12 @@ jobs:
       - run: cargo test --manifest-path app/Cargo.toml ${{ matrix.features }}
       - run: cargo build --release --manifest-path app/Cargo.toml ${{ matrix.features }}
 
-      # build.rs copies the FFmpeg DLLs next to the exe; the installer takes
-      # them from there. Without them the installed app doesn't start.
-      - name: Check FFmpeg DLLs (Windows)
+      # The installer bundles the DLLs next to the exe (`resources` in
+      # app/Cargo.toml); without them the installed app doesn't start.
+      - name: FFmpeg DLLs next to the exe (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          $dlls = Get-ChildItem app/target/release -Filter *.dll
-          $dlls | ForEach-Object { $_.Name }
-          if (-not $dlls) {
-            Get-ChildItem app/target/release/build -Directory -Filter "soundboard-*" | ForEach-Object {
-              Write-Host "== $($_.FullName)"
-              Get-ChildItem $_.FullName | ForEach-Object { $_.Name }
-              foreach ($f in "output", "stderr") {
-                $p = Join-Path $_.FullName $f
-                if (Test-Path $p) { Write-Host "-- $f"; Get-Content $p }
-              }
-            }
-            Write-Error "no FFmpeg DLLs in app/target/release"; exit 1
-          }
+        run: Copy-Item app/ffmpeg/bin/*.dll app/target/release/
 
       # cargo-packager's cached AppRun gets mode 0764, which current
       # appimagetool rejects ("needs at least mode 0755"). Put a 0755 copy
@@ -104,6 +90,13 @@ jobs:
       - name: Package
         working-directory: app
         run: cargo packager --release -f ${{ matrix.formats }}
+
+      - name: Check the installer has FFmpeg (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $list = 7z l (Get-ChildItem app/target/packages/*-setup.exe)[0].FullName
+          if (-not ($list | Select-String "avcodec-")) { Write-Error "installer lacks the FFmpeg DLLs"; exit 1 }
 
       - uses: actions/upload-artifact@v4
         with:
