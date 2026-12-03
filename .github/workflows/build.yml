@@ -78,7 +78,17 @@ jobs:
         run: |
           $dlls = Get-ChildItem app/target/release -Filter *.dll
           $dlls | ForEach-Object { $_.Name }
-          if (-not $dlls) { Write-Error "no FFmpeg DLLs in app/target/release"; exit 1 }
+          if (-not $dlls) {
+            Get-ChildItem app/target/release/build -Directory -Filter "soundboard-*" | ForEach-Object {
+              Write-Host "== $($_.FullName)"
+              Get-ChildItem $_.FullName | ForEach-Object { $_.Name }
+              foreach ($f in "output", "stderr") {
+                $p = Join-Path $_.FullName $f
+                if (Test-Path $p) { Write-Host "-- $f"; Get-Content $p }
+              }
+            }
+            Write-Error "no FFmpeg DLLs in app/target/release"; exit 1
+          }
 
       # cargo-packager's cached AppRun gets mode 0764, which current
       # appimagetool rejects ("needs at least mode 0755"). Put a 0755 copy
