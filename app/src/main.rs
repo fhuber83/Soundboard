@@ -25,6 +25,16 @@ use crate::video::{Player, VideoPlayer, VideoSender};
 
 pub const APP_ID: &str = "dev.soundboard.Soundboard";
 
+/// The app icon for window decorations and taskbars (X11, Windows; Wayland
+/// takes it from the desktop file that matches `APP_ID`).
+pub fn window_icon() -> Option<winit::window::Icon> {
+    let img = image::load_from_memory(include_bytes!("../icons/64x64.png"))
+        .ok()?
+        .into_rgba8();
+    let (w, h) = img.dimensions();
+    winit::window::Icon::from_rgba(img.into_raw(), w, h).ok()
+}
+
 const USAGE: &str = "Usage: soundboard [--trigger <button id or label>]... [--stop-all] [--show]
 
 Without options, starts the soundboard (or focuses the running one).

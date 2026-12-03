@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Cross-platform soundboard with global hotkeys and Stream Deck support"
 license = "MIT"
+authors = ["Friedrich Huber"]
 
 [dependencies]
 ab_glyph = "0.2"
@@ -49,3 +50,30 @@ hidapi = { version = "2.6", features = ["windows-native"] }
 lto = true
 codegen-units = 1
 strip = true
+
+[build-dependencies]
+embed-resource = "3"
+
+# Installers: `cargo packager --release -f deb,appimage` (Linux) or
+# `cargo packager --release -f nsis` (Windows), after `cargo build --release`.
+[package.metadata.packager]
+product-name = "Soundboard"
+identifier = "dev.soundboard.Soundboard"
+description = "Soundboard with global hotkeys and Stream Deck support"
+publisher = "Friedrich Huber"
+category = "Music"
+out-dir = "target/packages"
+icons = ["icons/32x32.png", "icons/64x64.png", "icons/128x128.png", "icons/icon.png", "icons/icon.ico"]
+# The FFmpeg DLLs that build.rs copies next to the exe (Windows builds with
+# FFMPEG_DIR; matches nothing on Linux, where FFmpeg is linked statically).
+resources = [{ src = "target/release/*.dll", target = "." }]
+
+[package.metadata.packager.deb]
+# Linked: static FFmpeg's libva/zlib, ALSA, udev (hidapi). Loaded at runtime
+# by winit: xkbcommon.
+depends = ["libva2", "libva-drm2", "zlib1g", "libasound2t64 | libasound2", "libudev1", "libxkbcommon0"]
+desktop-template = "../linux/soundboard.desktop.hbs"
+files = { "../linux/70-streamdeck.rules" = "usr/lib/udev/rules.d/70-streamdeck.rules" }
+
+[package.metadata.packager.nsis]
+installer-mode = "currentUser"

@@ -4,27 +4,29 @@ This file gives Claude Code (claude.ai/code) guidance for working in this reposi
 
 ## Project
 
-Soundboard: a cross-platform (Linux + Windows) native app. It plays audio and video from global hotkeys, mouse clicks or an Elgato Stream Deck. Everything is Rust in `src-tauri/` (the directory name is historical). Direction: a lean native binary. The UI is egui in our own winit loop (not eframe), drawn with wgpu; video is FFmpeg + wgpu in the same loop. There is no WebView and no Tauri anymore. `README.md` covers user-facing features, setup, and the architecture overview.
+Soundboard: a cross-platform (Linux + Windows) native app. It plays audio and video from global hotkeys, mouse clicks or an Elgato Stream Deck. Everything is Rust in `app/`. Direction: a lean native binary. The UI is egui in our own winit loop (not eframe), drawn with wgpu; video is FFmpeg + wgpu in the same loop. There is no WebView and no Tauri anymore. `README.md` covers user-facing features, setup, and the architecture overview.
 
-**Migration status** (branch `egui-ui`): phases 2 and 3 are done (Tauri removed, shared event loop, the full UI in egui: library, deck split view with drag and drop, button editor, settings, hotkey capture, file drops). Phase 4 packages with cargo-packager and deletes the leftovers: `ui/` (the old web UI, unused), `src-tauri/tauri*.conf.json`, `src-tauri/capabilities/`, `src-tauri/gen/`. Until then CI (`cargo tauri build`) and installers don't work.
+**Migration status** (branch `egui-ui`): the move from Tauri to egui is done (phases 1–4: shared event loop, the full UI in egui, packaging with cargo-packager, Tauri leftovers deleted, `src-tauri/` renamed to `app/`).
 
 ## Commands
 
 ```sh
-cd src-tauri && cargo run                          # run
-cargo build --release --manifest-path src-tauri/Cargo.toml   # release binary (no installers until phase 4)
-cargo test --manifest-path src-tauri/Cargo.toml    # all tests (what CI runs)
-cargo test --manifest-path src-tauri/Cargo.toml ranges        # single test by name
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
+cd app && cargo run                                         # run
+cargo build --release --manifest-path app/Cargo.toml        # release binary
+cargo test --manifest-path app/Cargo.toml                   # all tests (what CI runs)
+cargo test --manifest-path app/Cargo.toml ranges            # single test by name
+cargo clippy --manifest-path app/Cargo.toml --all-targets
 ```
 
-Linux release builds link a trimmed static LGPL FFmpeg: `scripts/build-ffmpeg.sh` (into `src-tauri/ffmpeg-static/`), then `PKG_CONFIG_PATH=$PWD/src-tauri/ffmpeg-static/lib/pkgconfig cargo build --release --features static-ffmpeg`. Without the feature, the system FFmpeg is linked dynamically (fine for development). The script's configure line decides which containers/codecs/hwaccels exist in releases — extend it when adding formats.
+Linux release builds link a trimmed static LGPL FFmpeg: `scripts/build-ffmpeg.sh` (into `app/ffmpeg-static/`), then `PKG_CONFIG_PATH=$PWD/app/ffmpeg-static/lib/pkgconfig cargo build --release --features static-ffmpeg`. Without the feature, the system FFmpeg is linked dynamically (fine for development). The script's configure line decides which containers/codecs/hwaccels exist in releases — extend it when adding formats.
 
-Cross-build/check for Windows from Linux (in `src-tauri/`): `FFMPEG_DIR=$PWD/ffmpeg cargo xwin build --release --target x86_64-pc-windows-msvc` (or `cargo xwin clippy --target x86_64-pc-windows-msvc` to check that changes compile on Windows). `ffmpeg/` holds an FFmpeg dev build (win64 LGPL shared, from BtbN/FFmpeg-Builds); the exe needs its DLLs next to it or on `PATH`.
+Installers: cargo-packager (config: `[package.metadata.packager]` in `app/Cargo.toml`). In `app/`, after `cargo build --release`: `cargo packager --release -f deb,appimage` (Linux; `NO_STRIP=1` if linuxdeploy's strip chokes on system libraries) or `-f nsis` (Windows, per-user install; bundles the `target/release/*.dll` that `build.rs` copied). Output goes to `app/target/packages/`. The `.deb` names its desktop file `soundboard.desktop` (after the binary); `linux/soundboard.desktop.hbs` adds `StartupWMClass=dev.soundboard.Soundboard` so desktops still match the windows to it. CI (`.github/workflows/build.yml`) runs clippy, the tests and the packaging on Ubuntu 24.04 and Windows, and works around cargo-packager caching AppRun with mode 0764 (current appimagetool wants 0755).
+
+Cross-build/check for Windows from Linux (in `app/`): `FFMPEG_DIR=$PWD/ffmpeg cargo xwin build --release --target x86_64-pc-windows-msvc` (or `cargo xwin clippy --target x86_64-pc-windows-msvc` to check that changes compile on Windows). `ffmpeg/` holds an FFmpeg dev build (win64 LGPL shared, from BtbN/FFmpeg-Builds); `build.rs` copies its DLLs next to the exe when the target is Windows and `FFMPEG_DIR` is set. `build.rs` also embeds the exe icon (`windows/soundboard.rc`, through `embed-resource`; cross builds use `llvm-rc`).
 
 `SOUNDBOARD_HWDEC=cuda|vaapi|vulkan|d3d11va|dxva2|none` forces a video decoder backend (default: first that works).
 
-`SOUNDBOARD_TEST_MEDIA=/dir cargo test --manifest-path src-tauri/Cargo.toml media_matrix -- --ignored --nocapture` decodes every file in `/dir` (once and looped) and prints decoder, frame count, video/audio length and timestamp problems. Run it with `--features static-ffmpeg` to check what release builds can play.
+`SOUNDBOARD_TEST_MEDIA=/dir cargo test --manifest-path app/Cargo.toml media_matrix -- --ignored --nocapture` decodes every file in `/dir` (once and looped) and prints decoder, frame count, video/audio length and timestamp problems. Run it with `--features static-ffmpeg` to check what release builds can play.
 
 Logging uses `env_logger` (default level `info`; override with `RUST_LOG`; `wgpu_core=warn,wgpu_hal=warn,naga=warn` quiets the renderer).
 

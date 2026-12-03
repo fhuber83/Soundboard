@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Builds a trimmed, static, LGPL FFmpeg for Linux release builds.
 #
-#   scripts/build-ffmpeg.sh [prefix]      (default: src-tauri/ffmpeg-static)
+#   scripts/build-ffmpeg.sh [prefix]      (default: app/ffmpeg-static)
 #
 # Then build with
 #
-#   PKG_CONFIG_PATH=<prefix>/lib/pkgconfig cargo tauri build --features static-ffmpeg
+#   PKG_CONFIG_PATH=<prefix>/lib/pkgconfig cargo build --release --manifest-path app/Cargo.toml --features static-ffmpeg
 #
 # Only what the soundboard plays is included: common containers and codecs,
 # with hardware decoding through VAAPI, NVDEC (CUDA) and Vulkan. AV1 also
@@ -24,8 +24,8 @@ VULKAN_HEADERS_VERSION=v1.4.369
 DAV1D_VERSION=1.5.5
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-prefix=$(realpath -m -s "${1:-$root/src-tauri/ffmpeg-static}")
-work=${FFMPEG_BUILD_DIR:-$root/src-tauri/target/ffmpeg-build}
+prefix=$(realpath -m -s "${1:-$root/app/ffmpeg-static}")
+work=${FFMPEG_BUILD_DIR:-$root/app/target/ffmpeg-build}
 stamp="$FFMPEG_VERSION $NV_HEADERS_VERSION $VULKAN_HEADERS_VERSION $DAV1D_VERSION $(sha256sum "$0" | cut -c1-16)"
 
 if [[ -f $prefix/.stamp && $(cat "$prefix/.stamp") == "$stamp" ]]; then

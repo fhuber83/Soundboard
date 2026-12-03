@@ -7,8 +7,12 @@ open-source libraries and needs neither the Elgato software nor an account.
 A single native Rust binary: the UI is [egui](https://github.com/emilk/egui)
 on winit + wgpu, video is decoded with FFmpeg. No WebView, no Electron.
 
-> **Work in progress:** the UI has moved from a web view (Tauri) to egui.
-> Installers aren't built yet (see [Building](#building)).
+## Installing
+
+The [GitHub Actions builds](../../actions) produce a `.deb` and an AppImage
+for Linux and an NSIS installer for Windows (per-user, no admin rights). The
+`.deb` also installs the udev rule for the Stream Deck; with the AppImage,
+install it by hand (see [Stream Deck setup](#stream-deck-setup)).
 
 ## Features
 
@@ -58,7 +62,7 @@ libraries.
 | Fedora | `systemd-devel alsa-lib-devel ffmpeg-free-devel clang` |
 
 ```sh
-cd src-tauri
+cd app
 cargo run                 # debug build
 cargo build --release     # -> target/release/soundboard
 ```
@@ -68,9 +72,9 @@ runs on any recent distro. Build it once (needs `nasm`, `meson`, `ninja`,
 `libva-dev`/`libva`, zlib headers and git) and enable the feature:
 
 ```sh
-scripts/build-ffmpeg.sh        # into src-tauri/ffmpeg-static/
-PKG_CONFIG_PATH=$PWD/src-tauri/ffmpeg-static/lib/pkgconfig \
-  cargo build --release --manifest-path src-tauri/Cargo.toml --features static-ffmpeg
+scripts/build-ffmpeg.sh        # into app/ffmpeg-static/
+PKG_CONFIG_PATH=$PWD/app/ffmpeg-static/lib/pkgconfig \
+  cargo build --release --manifest-path app/Cargo.toml --features static-ffmpeg
 ```
 
 For hardware video decoding you need the usual driver bits: VA-API drivers
@@ -79,9 +83,9 @@ Set `SOUNDBOARD_HWDEC=cuda|vaapi|vulkan|d3d11va|dxva2|none` to pick a
 decoder or turn hardware decoding off; the log shows which one is used.
 
 **Windows** needs the MSVC build tools and a shared FFmpeg build: extract
-e.g. `win64-lgpl-shared` from BtbN/FFmpeg-Builds to `src-tauri/ffmpeg/` and
-set `FFMPEG_DIR` to that folder. `soundboard.exe` needs the DLLs from its
-`bin/` next to it (or put `src-tauri/ffmpeg/bin` on `PATH` for `cargo run`).
+e.g. `win64-lgpl-shared` from BtbN/FFmpeg-Builds to `app/ffmpeg/` and
+set `FFMPEG_DIR` to that folder. The build copies the DLLs from its `bin/`
+next to `soundboard.exe`, which needs them there.
 
 ### Cross-compiling for Windows from Linux
 
@@ -90,14 +94,29 @@ Needs LLVM (`clang`, `lld`, `llvm-rc`) and `cargo install cargo-xwin --locked`.
 accept Microsoft's license for them.
 
 ```sh
-cd src-tauri
+cd app
 FFMPEG_DIR=$PWD/ffmpeg cargo xwin build --release --target x86_64-pc-windows-msvc
 # -> target/x86_64-pc-windows-msvc/release/soundboard.exe (+ the FFmpeg DLLs)
 ```
 
-Installers (deb, rpm, AppImage, NSIS) will be built with cargo-packager;
-the GitHub Actions workflow in `.github/workflows/build.yml` is being moved
-over and doesn't work at the moment.
+### Installers
+
+Installers are built with [cargo-packager](https://github.com/crabnebula-dev/cargo-packager)
+(`cargo install cargo-packager --locked`) from the release binary, into
+`app/target/packages/`:
+
+```sh
+cd app
+cargo build --release [--features static-ffmpeg]
+cargo packager --release -f deb,appimage   # Linux
+cargo packager --release -f nsis           # Windows (with FFMPEG_DIR set for the build)
+```
+
+The configuration is under `[package.metadata.packager]` in `app/Cargo.toml`.
+The AppImage step can fail on two things: if it says `AppRun` "needs at least
+mode 0755", run `chmod 755 ~/.cache/.cargo-packager/AppImage/AppRun-x86_64`;
+if `strip` can't read a system library (newer distros), set `NO_STRIP=1`.
+`.github/workflows/build.yml` builds all of them on every push.
 
 ## Stream Deck setup
 
@@ -107,7 +126,7 @@ over and doesn't work at the moment.
   sudo cp linux/70-streamdeck.rules /etc/udev/rules.d/
   sudo udevadm control --reload-rules && sudo udevadm trigger
   ```
-  The `.deb`/`.rpm` packages install this rule automatically.
+  The `.deb` package installs this rule automatically.
 - **Windows**: quit the official Elgato Stream Deck app first. It holds the
   device exclusively.
 
@@ -162,7 +181,7 @@ e.g. `Ctrl+Alt+Digit1`, `Shift+F13`, `Numpad7`.
 ## Architecture
 
 ```
-src-tauri/src/           (the directory name is historical)
+app/src/
   main.rs              startup: single-instance check, wiring, run the loop
   app.rs               the winit event loop (main thread): main window, video window, hotkeys
   core.rs              config, triggering, CLI; reports to the UI through events

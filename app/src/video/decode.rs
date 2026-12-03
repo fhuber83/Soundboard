@@ -868,7 +868,7 @@ mod tests {
 /// Decodes every file in `$SOUNDBOARD_TEST_MEDIA` and prints a report:
 ///
 ///   SOUNDBOARD_TEST_MEDIA=/path/to/clips cargo test --manifest-path \
-///     src-tauri/Cargo.toml media_matrix -- --ignored --nocapture
+///     app/Cargo.toml media_matrix -- --ignored --nocapture
 ///
 /// Set `SOUNDBOARD_HWDEC` to test a particular (or no) hardware decoder.
 #[cfg(test)]

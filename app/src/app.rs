@@ -77,6 +77,7 @@ impl App {
         #[allow(unused_mut)]
         let mut attrs = Window::default_attributes()
             .with_title("Soundboard")
+            .with_window_icon(crate::window_icon())
             .with_inner_size(LogicalSize::new(1100.0, 720.0))
             .with_min_inner_size(LogicalSize::new(520.0, 400.0));
         #[cfg(target_os = "linux")]

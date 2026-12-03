@@ -92,6 +92,7 @@ pub struct SoundboardUi {
 impl SoundboardUi {
     pub fn new(core: Arc<Core>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let st = core.initial_state();
+        #[cfg_attr(not(debug_assertions), allow(unused_mut))]
         let mut ui = SoundboardUi {
             core,
             config: st.config,

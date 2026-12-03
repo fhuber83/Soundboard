@@ -314,6 +314,7 @@ impl Player {
         #[allow(unused_mut)]
         let mut attrs = Window::default_attributes()
             .with_title("Soundboard – Video")
+            .with_window_icon(crate::window_icon())
             .with_inner_size(LogicalSize::new(960.0, 540.0))
             .with_window_level(level)
             .with_visible(false)
