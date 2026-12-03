@@ -21,7 +21,7 @@ jobs:
             formats: nsis
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Linux dependencies
         if: runner.os == 'Linux'
@@ -33,7 +33,7 @@ jobs:
       # run on any recent distro (scripts/build-ffmpeg.sh).
       - name: Cache FFmpeg (Linux)
         if: runner.os == 'Linux'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: app/ffmpeg-static
           key: ffmpeg-static-${{ runner.os }}-${{ hashFiles('scripts/build-ffmpeg.sh') }}
@@ -98,7 +98,7 @@ jobs:
           $list = 7z l (Get-ChildItem app/target/packages/*-setup.exe)[0].FullName
           if (-not ($list | Select-String "avcodec-")) { Write-Error "installer lacks the FFmpeg DLLs"; exit 1 }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: soundboard-${{ runner.os }}
           path: |
