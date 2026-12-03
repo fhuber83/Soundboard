@@ -1,5 +1,4 @@
-src-tauri/target/
-src-tauri/gen/schemas/
+app/target/
 dist/
-src-tauri/ffmpeg
-src-tauri/ffmpeg-static
+app/ffmpeg
+app/ffmpeg-static

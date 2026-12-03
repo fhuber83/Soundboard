@@ -1,0 +1,79 @@
+[package]
+name = "soundboard"
+version = "0.1.0"
+edition = "2024"
+description = "Cross-platform soundboard with global hotkeys and Stream Deck support"
+license = "MIT"
+authors = ["Friedrich Huber"]
+
+[dependencies]
+ab_glyph = "0.2"
+anyhow = "1.0.104"
+crossbeam-channel = "0.5.17"
+egui = { version = "0.38", features = ["default_fonts", "monochrome_emoji_fonts"] }
+egui-wgpu = { version = "0.38", default-features = false }
+egui-winit = { version = "0.38", default-features = false, features = ["clipboard", "links", "wayland", "x11"] }
+elgato-streamdeck = "0.14.0"
+env_logger = "0.11.11"
+epaint_default_fonts = { version = "0.38", features = ["monochrome_emoji_fonts"] }
+ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "format", "software-resampling", "software-scaling"] }
+global-hotkey = "0.10"
+image = "0.25.10"
+interprocess = "2"
+log = "0.4.35"
+pollster = "1.0.3"
+rfd = "0.18"
+rodio = "0.23.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "vulkan", "dx12", "gles", "parking_lot"] }
+winit = "0.30"
+
+[features]
+# Link the FFmpeg built by scripts/build-ffmpeg.sh statically (Linux release
+# builds; set PKG_CONFIG_PATH to its lib/pkgconfig).
+static-ffmpeg = ["ffmpeg-next/static"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14.1", features = ["global_shortcuts"] }
+cpal = { version = "0.18", features = ["pulseaudio"] }
+futures-util = "0.3.34"
+tokio = { version = "1.54.1", features = ["sync", "macros", "rt-multi-thread"] }
+# File drops on Wayland (winit 0.30 has none there), on winit's connection.
+wayland-backend = { version = "0.3.17", features = ["client_system"] }
+wayland-client = "0.31.15"
+
+[target."cfg(windows)".dependencies]
+hidapi = { version = "2.6", features = ["windows-native"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[build-dependencies]
+embed-resource = "3"
+
+# Installers: `cargo packager --release -f deb,appimage` (Linux) or
+# `cargo packager --release -f nsis` (Windows), after `cargo build --release`.
+[package.metadata.packager]
+product-name = "Soundboard"
+identifier = "dev.soundboard.Soundboard"
+description = "Soundboard with global hotkeys and Stream Deck support"
+publisher = "Friedrich Huber"
+category = "Music"
+out-dir = "target/packages"
+icons = ["icons/32x32.png", "icons/64x64.png", "icons/128x128.png", "icons/icon.png", "icons/icon.ico"]
+# The FFmpeg DLLs, copied next to the exe before packaging on Windows (see
+# build.yml; matches nothing on Linux, where FFmpeg is linked statically).
+resources = [{ src = "target/release/*.dll", target = "." }]
+
+[package.metadata.packager.deb]
+# Linked: static FFmpeg's libva/zlib, ALSA, udev (hidapi). Loaded at runtime
+# by winit: xkbcommon.
+depends = ["libva2", "libva-drm2", "zlib1g", "libasound2t64 | libasound2", "libudev1", "libxkbcommon0"]
+desktop-template = "../linux/soundboard.desktop.hbs"
+files = { "../linux/70-streamdeck.rules" = "usr/lib/udev/rules.d/70-streamdeck.rules" }
+
+[package.metadata.packager.nsis]
+installer-mode = "currentUser"
